@@ -19143,6 +19143,8 @@ agx_draw_without_restart(struct agx_batch *batch,
    ctx->base.draw_vbo(&ctx->base, &new_info, drawid_offset, &new_indirect, NULL,
                       1);
    ctx->active_draw_without_restart = false;
+
+   pipe_resource_reference(&indirect_synthesized.buffer, NULL);
 }
 
 static bool
