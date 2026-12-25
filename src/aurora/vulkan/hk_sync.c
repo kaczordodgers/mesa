@@ -8555,6 +8555,13 @@ hk_sync_hoist_cdm_before_vdm(struct hk_cmd_buffer *cmd, struct hk_cs *vdm_cs,
       hoist_merge_a_transitive(cdm_cs->sync.dep, vdm_cs->sync.dep);
       hoist_merge_a_transitive(cdm_cs->sync.dep, vdm_cs->sync.dep_ta);
    }
+   /* A compute stream has no TA half, but hk_sync_merge() adds dep_ta to the
+    * dep of the stream that takes this one in. */
+   if (cdm_cs->sync.dep_ta[HK_SYNC_VDM].cut == vdm_cs) {
+      cdm_cs->sync.dep_ta[HK_SYNC_VDM].cut = prev_vdm;
+      hoist_merge_a_transitive(cdm_cs->sync.dep_ta, vdm_cs->sync.dep);
+      hoist_merge_a_transitive(cdm_cs->sync.dep_ta, vdm_cs->sync.dep_ta);
+   }
    replace_pointer(&cdm_cs->sync.att_barrier_fallback, vdm_cs, prev_vdm);
    replace_pointer(&cdm_cs->sync.skip_fallback[HK_SYNC_VDM], vdm_cs, prev_vdm);
    replace_pointer(&cdm_cs->sync.prev_mem, vdm_cs, vdm_cs->sync.prev_mem);

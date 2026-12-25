@@ -1489,6 +1489,43 @@ test_refusals_and_sync_invariants(void)
    }
 }
 
+/* A compute stream moved ahead of a render (hk_sync_hoist_cdm_before_vdm())
+ * and then merged into an earlier compute stream must not leave that stream
+ * waiting on the render, which now follows it. */
+static void
+test_cdm_hoist_then_merge(void)
+{
+   struct vdm_spec spec = {
+      .color = make_image(VK_FORMAT_R8G8B8A8_UNORM, UINT64_C(0x2500100000), 0),
+      .color_load = VK_ATTACHMENT_LOAD_OP_CLEAR,
+      .color_store = VK_ATTACHMENT_STORE_OP_STORE,
+      .draws = 1,
+   };
+
+   for (unsigned earlier = 0; earlier < 2; ++earlier) {
+      struct hk_cmd_buffer *cmd = new_cmd();
+      struct hk_cs *prev = earlier ? add_vdm(cmd, &spec, NULL, NULL) : NULL;
+      struct hk_cs *first = add_cdm(cmd);
+      struct hk_cs *render = add_vdm(cmd, &spec, NULL, NULL);
+      hk_sync_barrier(cmd, HK_SYNC_ALL, HK_SYNC_ALL);
+      struct hk_cs *copy = add_cdm(cmd);
+      T("CDM hoist: the barrier makes both halves wait on the render",
+        copy->sync.dep[HK_SYNC_VDM].cut == render &&
+           copy->sync.dep_ta[HK_SYNC_VDM].cut == render);
+
+      hk_sync_hoist_cdm_before_vdm(cmd, render, copy);
+      T("CDM hoist: both halves wait on the render before it",
+        copy->sync.dep[HK_SYNC_VDM].cut == prev &&
+           copy->sync.dep_ta[HK_SYNC_VDM].cut == prev);
+
+      hk_sync_merge(cmd, first, copy);
+      list_del(&copy->node);
+      T("CDM hoist: the merged stream does not wait on a later render",
+        first->sync.dep[HK_SYNC_VDM].cut == prev &&
+           first->sync.dep_ta[HK_SYNC_VDM].cut == prev);
+   }
+}
+
 int
 main(void)
 {
@@ -1508,6 +1545,7 @@ main(void)
       test_empty_clear_hoist();
       test_scissor_dbias_rebase_and_prefix();
       test_refusals_and_sync_invariants();
+      test_cdm_hoist_then_merge();
 
       ralloc_free(test_ctx);
       test_ctx = NULL;
