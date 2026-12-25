@@ -3472,6 +3472,10 @@ agx_fast_clear_surface_eligible(const struct agx_batch *batch,
        !ail_is_level_logically_compressed(&rsrc->layout, level))
       return false;
 
+   /* Later texture reads could decode the new pixels with the old metadata. */
+   if (agx_chip_raw_metadata_writes_stale(dev->chip))
+      return false;
+
    /* libagx_fast_clear targets GPU-tiled compressed layouts and packs
     * void-alpha channels (X8/X2) as zero via util_format_pack_rgba(). Keep
     * Interchange scanout and AGX3 shared compressed BOs on the VDM+PBE clear

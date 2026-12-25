@@ -45,6 +45,17 @@ flush_and_wait(struct pipe_screen *screen, struct pipe_context *pipe)
    screen->fence_reference(screen, &fence, NULL);
 }
 
+/* A compute shader that writes the metadata leaves the texture units with the old
+ * copy (agx_chip_raw_metadata_writes_stale), so the clear has to be a render. */
+static void
+check_clear_renders(struct pipe_context *pipe)
+{
+   struct agx_context *ctx = agx_context(pipe);
+   CHECK(ctx->batch && ctx->batch->clear && !ctx->batch->draws);
+   CHECK(!agx_try_fast_clear_batch(ctx, ctx->batch));
+   CHECK(ctx->batch->vdm.bo && !ctx->batch->cdm.bo);
+}
+
 int
 main(void)
 {
@@ -93,10 +104,30 @@ main(void)
       pipe->set_framebuffer_state(pipe, &fb);
       union pipe_color_union col = {.f = {0.25f, 0.5f, 0.75f, 1.0f}};
       pipe->clear(pipe, PIPE_CLEAR_COLOR0, 0xf, 0, NULL, &col, 1.0, 0);
+      check_clear_renders(pipe);
       flush_and_wait(screen, pipe);
       pipe->set_framebuffer_state(pipe, &(struct pipe_framebuffer_state){0});
       pipe_resource_reference(&res, NULL);
    }
+
+   /* So does depth. */
+   struct pipe_resource depth_t = {
+      .target = PIPE_TEXTURE_2D, .format = PIPE_FORMAT_Z32_FLOAT,
+      .width0 = 64, .height0 = 64, .depth0 = 1, .array_size = 1,
+      .bind = PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_SAMPLER_VIEW,
+   };
+   struct pipe_resource *depth = screen->resource_create(screen, &depth_t);
+   CHECK(depth && is_compressed(depth));
+   struct pipe_framebuffer_state depth_fb = {
+      .width = 64, .height = 64, .layers = 1,
+      .zsbuf = {.texture = depth, .format = depth->format},
+   };
+   pipe->set_framebuffer_state(pipe, &depth_fb);
+   pipe->clear(pipe, PIPE_CLEAR_DEPTH, 0, 0, NULL, NULL, 0.5, 0);
+   check_clear_renders(pipe);
+   flush_and_wait(screen, pipe);
+   pipe->set_framebuffer_state(pipe, &(struct pipe_framebuffer_state){0});
+   pipe_resource_reference(&depth, NULL);
 
    /* 2x/4x MSAA colour stays plain on G18G. */
    static const unsigned msaa[] = {2, 4};
