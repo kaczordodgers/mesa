@@ -199,8 +199,22 @@ struct BufferGraphEvaluator {
             case nir_op_ushr: result[c] = src(0) >> (src(1) & 63); break;
             case nir_op_udiv: result[c] = src(0) / src(1); break;
             case nir_op_umod: result[c] = src(0) % src(1); break;
+            case nir_op_u2u8: result[c] = src(0) & 0xffu; break;
             case nir_op_u2u16:
             case nir_op_i2i16: result[c] = src(0) & 0xffffu; break;
+            case nir_op_extract_u8:
+               result[c] = (src(0) >> ((src(1) & 3u) * 8u)) & 0xffu;
+               break;
+            case nir_op_extract_u16:
+               result[c] = (src(0) >> ((src(1) & 1u) * 16u)) & 0xffffu;
+               break;
+            case nir_op_ubitfield_extract: {
+               const unsigned off = src(1) & 31u;
+               const unsigned bits = src(2) & 31u;
+               result[c] = bits ? ((src(0) >> off) & ((UINT64_C(1) << bits) - 1))
+                                : 0;
+               break;
+            }
             case nir_op_b2f32: result[c] = src(0) ? 0x3f800000u : 0u; break;
             case nir_op_b2i32:
             case nir_op_u2u32:
@@ -295,10 +309,22 @@ struct BufferGraphEvaluator {
             uint64_t addr = scalar(intr->src[0].ssa);
             EXPECT_GE(addr, UINT64_C(0x100000));
             EXPECT_LT(addr, UINT64_C(0x200000));
-            uint64_t word = (addr - UINT64_C(0x100000)) / 4;
+            const uint64_t base_off = addr - UINT64_C(0x100000);
+            const unsigned elem_bytes = intr->def.bit_size / 8;
             for (unsigned c = 0; c < intr->def.num_components; ++c) {
-               auto it = raw_mem.find(word + c);
-               result[c] = it != raw_mem.end() ? it->second : raw_word(word + c);
+               const uint64_t byte_off = base_off + uint64_t(c) * elem_bytes;
+               const uint64_t word = byte_off / 4;
+               auto it = raw_mem.find(word);
+               const uint32_t w = it != raw_mem.end() ? it->second : raw_word(word);
+               if (elem_bytes == 4) {
+                  result[c] = w;
+               } else if (elem_bytes == 2) {
+                  result[c] = (w >> ((byte_off & 2u) * 8u)) & 0xffffu;
+               } else if (elem_bytes == 1) {
+                  result[c] = (w >> ((byte_off & 3u) * 8u)) & 0xffu;
+               } else {
+                  ADD_FAILURE() << "Unhandled load_global bit_size " << intr->def.bit_size;
+               }
             }
             ++storage_raw_reads;
             events.push_back("raw_load");
@@ -2074,5 +2100,165 @@ TEST(StorageTexelBufferRaw, AtomicAndCrossPathFencing)
       EXPECT_EQ(eval.storage_raw_reads, 0u);
       EXPECT_EQ(eval.texture_reads, 1u);
       ralloc_free(b.shader);
+   }
+}
+
+static nir_def *
+null_buffer_metadata_cb(nir_builder *b, nir_tex_instr *tex)
+{
+   return NULL;
+}
+
+TEST(StorageTexelBufferRaw, LongOobAlphaPreserved)
+{
+   struct LongFormatCase {
+      enum pipe_format format;
+      uint32_t kind;
+      bool has_alpha;
+   };
+   const LongFormatCase cases[] = {
+      {PIPE_FORMAT_R8_UINT, AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R8, false},
+      {PIPE_FORMAT_R8G8_UINT, AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RG8, false},
+      {PIPE_FORMAT_R8G8B8A8_UINT, AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA8, true},
+      {PIPE_FORMAT_R16_UINT, AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R16, false},
+      {PIPE_FORMAT_R16G16_UINT, AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RG16, false},
+      {PIPE_FORMAT_R16G16B16A16_UINT, AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA16, true},
+      {PIPE_FORMAT_R32_UINT, AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R32, false},
+      {PIPE_FORMAT_R32G32_UINT, AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RG32, false},
+      {PIPE_FORMAT_R32G32B32A32_UINT, AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA32, true},
+      {PIPE_FORMAT_R10G10B10A2_UINT, AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGB10A2, true},
+   };
+
+   /* 1. Declared-format loads on both lower_buffer_image_raw() and the
+    *    lower_buffer_image() fallback (via buffer_metadata_cb), plus sparse
+    *    loads: out-of-bounds reads must return (0, 0, 0, 1) for formats
+    *    without alpha and (0, 0, 0, 0) for formats with alpha. */
+   for (const LongFormatCase &fc : cases) {
+      for (bool use_fallback : {false, true}) {
+         for (bool sparse : {false, true}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "kind=" << fc.kind << " fallback=" << use_fallback
+                         << " sparse=" << sparse);
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_COMPUTE, &agx_nir_options, "long storage oob");
+            nir_def *idx =
+               nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+            nir_def *zero = nir_imm_int(&b, 0);
+            nir_def *tex_handle =
+               nir_bindless_image_agx(&b, zero, .desc_set = 0);
+            nir_def *coord = nir_vec4(&b, idx, zero, zero, zero);
+            nir_def *loaded =
+               sparse ? nir_bindless_image_sparse_load(
+                           &b, 5, 32, tex_handle, coord, zero, zero,
+                           .image_dim = GLSL_SAMPLER_DIM_BUF,
+                           .format = fc.format, .dest_type = nir_type_uint32)
+                      : nir_bindless_image_load(
+                           &b, 4, 32, tex_handle, coord, zero, zero,
+                           .image_dim = GLSL_SAMPLER_DIM_BUF,
+                           .format = fc.format, .dest_type = nir_type_uint32);
+            nir_store_global(&b, nir_trim_vector(&b, loaded, 4),
+                             nir_imm_int64(&b, 0x200000));
+            if (sparse)
+               nir_store_global(&b, nir_channel(&b, loaded, 4),
+                                nir_imm_int64(&b, 0x200010));
+
+            if (use_fallback) {
+               nir_validate_shader(b.shader, "before fallback");
+               EXPECT_TRUE(agx_nir_lower_texture_with_buffer_metadata_cb(
+                  b.shader, 9, null_buffer_metadata_cb, false));
+               bool progress;
+               do {
+                  progress = nir_opt_constant_folding(b.shader);
+                  progress |= nir_opt_algebraic(b.shader);
+                  progress |= nir_opt_dead_cf(b.shader);
+                  progress |= nir_opt_dce(b.shader);
+               } while (progress);
+               nir_validate_shader(b.shader, "after fallback");
+            } else {
+               lower_buffer_shader(b.shader, false, false);
+            }
+
+            for (uint32_t index : {16u, UINT32_MAX}) {
+               BufferGraphEvaluator eval;
+               eval.use_handle_offset = true;
+               eval.index = index;
+               eval.elements = 16;
+               eval.tail = 0;
+               eval.rgb32 = fc.kind;
+               eval.list(&nir_shader_get_entrypoint(b.shader)->body);
+
+               ASSERT_EQ(eval.outputs.size(), sparse ? 2u : 1u);
+               EXPECT_EQ(eval.storage_raw_reads, 0u);
+               EXPECT_EQ(eval.texture_reads, 0u);
+               EXPECT_EQ(eval.outputs[0][0], 0u);
+               EXPECT_EQ(eval.outputs[0][1], 0u);
+               EXPECT_EQ(eval.outputs[0][2], 0u);
+               EXPECT_EQ(eval.outputs[0][3], fc.has_alpha ? 0u : 1u);
+               if (sparse) {
+                  EXPECT_EQ(eval.outputs[1][0], 0u);
+               }
+            }
+            ralloc_free(b.shader);
+         }
+      }
+   }
+
+   /* 2. Formatless loads (uint32, float32, and uint16): runtime dispatch on
+    *    raw_word must also preserve OOB alpha 1 for alpha-less long kinds. */
+   for (nir_alu_type type : {nir_type_uint32, nir_type_float32, nir_type_uint16}) {
+      const unsigned bits = nir_alu_type_get_type_size(type);
+      for (bool use_fallback : {false, true}) {
+         SCOPED_TRACE(::testing::Message()
+                      << "type=" << type << " fallback=" << use_fallback);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "long formatless oob");
+         nir_def *idx =
+            nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+         nir_def *zero = nir_imm_int(&b, 0);
+         nir_def *tex_handle =
+            nir_bindless_image_agx(&b, zero, .desc_set = 0);
+         nir_def *coord = nir_vec4(&b, idx, zero, zero, zero);
+         nir_def *loaded = nir_bindless_image_load(
+            &b, 4, bits, tex_handle, coord, zero, zero,
+            .image_dim = GLSL_SAMPLER_DIM_BUF, .format = PIPE_FORMAT_NONE,
+            .dest_type = type);
+         nir_store_global(&b, nir_u2u32(&b, loaded),
+                          nir_imm_int64(&b, 0x200000));
+
+         if (use_fallback) {
+            nir_validate_shader(b.shader, "before fallback");
+            EXPECT_TRUE(agx_nir_lower_texture_with_buffer_metadata_cb(
+               b.shader, 9, null_buffer_metadata_cb, false));
+            bool progress;
+            do {
+               progress = nir_opt_constant_folding(b.shader);
+               progress |= nir_opt_algebraic(b.shader);
+               progress |= nir_opt_dead_cf(b.shader);
+               progress |= nir_opt_dce(b.shader);
+            } while (progress);
+            nir_validate_shader(b.shader, "after fallback");
+         } else {
+            lower_buffer_shader(b.shader, false, false);
+         }
+
+         for (const LongFormatCase &fc : cases) {
+            BufferGraphEvaluator eval;
+            eval.use_handle_offset = true;
+            eval.index = 16;
+            eval.elements = 16;
+            eval.tail = 0;
+            eval.rgb32 = fc.kind;
+            eval.list(&nir_shader_get_entrypoint(b.shader)->body);
+
+            ASSERT_EQ(eval.outputs.size(), 1u);
+            EXPECT_EQ(eval.storage_raw_reads, 0u);
+            EXPECT_EQ(eval.texture_reads, 0u);
+            EXPECT_EQ(eval.outputs[0][0], 0u);
+            EXPECT_EQ(eval.outputs[0][1], 0u);
+            EXPECT_EQ(eval.outputs[0][2], 0u);
+            EXPECT_EQ(eval.outputs[0][3], fc.has_alpha ? 0u : 1u);
+         }
+         ralloc_free(b.shader);
+      }
    }
 }

@@ -1159,6 +1159,63 @@ agx_texel_buffer_long_kind(enum pipe_format format)
    }
 }
 
+static bool
+long_texel_buffer_kind_has_alpha(uint32_t kind)
+{
+   switch (kind) {
+   case AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA8:
+   case AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA16:
+   case AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA32:
+   case AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGB10A2:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* Out-of-bounds reads from long storage texel buffers (unsigned integer
+ * formats only) must follow Vulkan robust image/buffer access: (0, 0, 0, 1)
+ * for formats without an alpha channel and (0, 0, 0, 0) for formats with one.
+ */
+static nir_def *
+long_texel_buffer_oob_texel(nir_builder *b, uint32_t format_long_kind,
+                            nir_def *raw_word, unsigned read_mask)
+{
+   if (!(read_mask & 0x8u))
+      return nir_imm_zero(b, 4, 32);
+
+   nir_def *zero = nir_imm_int(b, 0);
+   nir_def *one = nir_imm_int(b, 1);
+   nir_def *oob_a;
+   if (format_long_kind) {
+      oob_a = long_texel_buffer_kind_has_alpha(format_long_kind) ? zero : one;
+   } else {
+      static_assert(
+         AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R8 == 5u &&
+            AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RG8 == 6u &&
+            AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA8 == 7u &&
+            AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R16 == 8u &&
+            AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RG16 == 9u &&
+            AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA16 == 10u &&
+            AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R32 == 11u &&
+            AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RG32 == 12u &&
+            AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA32 == 13u &&
+            AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGB10A2 == 14u,
+         "long raw texel buffer kinds must match alpha predicate");
+      nir_def *has_alpha = nir_ior(
+         b,
+         nir_ior(b,
+                 nir_ieq_imm(b, raw_word,
+                             AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA8),
+                 nir_ieq_imm(b, raw_word,
+                             AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA16)),
+         nir_uge_imm(b, raw_word, AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA32));
+      oob_a = nir_bcsel(b, has_alpha, zero, one);
+   }
+
+   return nir_vec4(b, zero, zero, zero, oob_a);
+}
+
 /* Views past 2^28 texels have unsigned integer formats only. An integer access
  * reads one in its own type. A 32-bit float access that declares no format can
  * be bound to one as well: D3D12 translation layers load and store raw 32-bit
@@ -1632,7 +1689,8 @@ lower_buffer_image_raw(nir_shader *s,
                   nir_def *v =
                      libagx_buffer_raw_load(&b, raw_base, view_coord, long_kind);
                   nir_push_else(&b, ib);
-                  nir_def *z = nir_imm_zero(&b, 4, 32);
+                  nir_def *z = long_texel_buffer_oob_texel(
+                     &b, format_long_kind, raw_word, eff_read_mask);
                   nir_pop_if(&b, ib);
                   record_cf_calls(&ib->cf_node,
                                   fence_info ? fence_info->mem_reads : NULL);
@@ -3847,15 +3905,20 @@ lower_buffer_image(nir_builder *b, nir_intrinsic_instr *intr,
                                     b, nir_u2u32(b, intr->src[3].ssa), 0, 4));
          nir_pop_if(b, NULL);
       } else {
+         const unsigned data = intr->def.num_components - (sparse ? 1 : 0);
+         const unsigned read_mask =
+            (nir_intrinsic_access(intr) & ACCESS_VOLATILE)
+               ? BITFIELD_MASK(data)
+               : (nir_def_components_read(&intr->def) & BITFIELD_MASK(data));
          nir_if *in_bounds = nir_push_if(b, raw_valid);
          nir_def *value =
             libagx_buffer_raw_load(b, raw_base, view_coord, raw_kind);
          nir_push_else(b, in_bounds);
-         nir_def *zero = nir_imm_zero(b, 4, 32);
+         nir_def *zero =
+            long_texel_buffer_oob_texel(b, format_kind, raw_word, read_mask);
          nir_pop_if(b, in_bounds);
          raw = nir_if_phi(b, value, zero);
 
-         const unsigned data = intr->def.num_components - (sparse ? 1 : 0);
          nir_def *comps[NIR_MAX_VEC_COMPONENTS];
          for (unsigned i = 0; i < data; ++i) {
             comps[i] = nir_u2uN(b, nir_channel(b, raw, i), intr->def.bit_size);
