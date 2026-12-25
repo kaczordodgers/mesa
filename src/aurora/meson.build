@@ -137,6 +137,21 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # A pool has room for the sets it was created for, also if their descriptor
+  # count is variable.
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g16g', 'g17p', 'g17s', 'g18g']
+    test(
+      'hk-' + chip + '-variable-count-pool',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_variable_count_pool_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # Uploads that a chain of barriers orders stay in one compute stream.
   foreach chip : ['g15s', 'g16g', 'g17p', 'g17s', 'g17d']
     test(
