@@ -19660,10 +19660,14 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
 
    unsigned patch_vertices = ctx->patch_vertices;
 
+   /* Too few vertices for a patch */
+   if (!indirect && draws->count < patch_vertices)
+      return;
+
    /* OpenGL allows omitting the tcs, fill in a passthrough program if needed.
     * In principle, we could optimize this case, but I don't think it matters.
     */
-   bool unbind_tcs_when_done = false;
+   const bool unbind_tcs_when_done = !tcs;
    if (!tcs) {
       struct agx_uncompiled_shader *vs = ctx->stage[MESA_SHADER_VERTEX].shader;
 
@@ -19691,8 +19695,6 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
       }
 
       tcs = vs->passthrough_tcs[patch_vertices - 1];
-      ctx->base.bind_tcs_state(&ctx->base, tcs);
-      unbind_tcs_when_done = true;
    }
 
    enum tess_primitive_mode mode =
@@ -19728,6 +19730,11 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
       batch->g17g_prims = AGX_G17G_RENDER_PRIMS;
       batch->g17g_small_budget = true;
    }
+
+   /* The passthrough program is freed with the vertex shader. From here on,
+    * every way out has to unbind it. */
+   if (unbind_tcs_when_done)
+      ctx->base.bind_tcs_state(&ctx->base, tcs);
 
    agx_batch_init_state(batch);
 
@@ -19810,8 +19817,6 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
       poly_vertex_params_set_draw(&vp, draws->count, info->instance_count);
 
       unsigned in_patches = draws->count / patch_vertices;
-      if (in_patches == 0)
-         return;
 
       /* TCS invocation counter increments once per-patch. A draw drawn in
        * parts counts its first instance's parts, as it would whole. */
