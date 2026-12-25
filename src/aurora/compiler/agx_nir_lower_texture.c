@@ -1507,6 +1507,31 @@ record_new_block_calls(nir_block *block, nir_instr *prev, struct set *dst)
    }
 }
 
+/* A raw load reads the primary mapping, where an unbound page of a sparse view
+ * is not zero: mask `data` as lower_buffer_image() does, and append the
+ * residency code of a sparse load. `valid` (or NULL) is the bounds check, and
+ * an out-of-bounds load counts as resident. */
+static nir_def *
+mask_raw_storage_load(nir_builder *b, nir_def *desc, nir_def *view_coord,
+                      nir_def *valid, nir_def *data, bool sparse_load,
+                      const struct agx_texture_lower_options *options)
+{
+   nir_def *resident;
+   nir_def *masked = mask_unbound_buffer_texel(
+      b, desc, load_buffer_residency_word(b, desc), view_coord,
+      valid ? nir_inot(b, valid) : NULL, data, &resident, options);
+   if (!sparse_load)
+      return masked;
+
+   nir_def *code = nir_bcsel(b, resident, nir_imm_int(b, AGX_RESIDENT),
+                             nir_imm_int(b, AGX_RESIDENT ^ 1));
+   nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned i = 0; i < data->num_components; ++i)
+      comps[i] = nir_channel(b, masked, i);
+   comps[data->num_components] = nir_u2uN(b, code, data->bit_size);
+   return nir_vec(b, comps, data->num_components + 1);
+}
+
 /* Lower eligible storage texel buffer loads and stores to raw device memory
  * BEFORE fence_image() and fence_image_atomics():
  *  - Non-sparse identity-swizzle 32-bit R32/RG32/RGBA32 views lower directly
@@ -1718,10 +1743,15 @@ lower_buffer_image_raw(nir_shader *s,
                for (unsigned i = 0; i < data_comps; ++i)
                   comps[i] =
                      nir_u2uN(&b, nir_channel(&b, raw4, i), intr->def.bit_size);
-               if (sparse)
-                  comps[data_comps] =
-                     nir_imm_intN_t(&b, AGX_RESIDENT, intr->def.bit_size);
-               long_val = nir_vec(&b, comps, intr->def.num_components);
+               long_val = nir_vec(&b, comps, data_comps);
+               if (options->sparse_buffer_residency) {
+                  long_val =
+                     mask_raw_storage_load(&b, desc, view_coord, raw_valid,
+                                           long_val, sparse, options);
+               } else if (sparse) {
+                  long_val = nir_pad_vector_imm_int(&b, long_val, AGX_RESIDENT,
+                                                    intr->def.num_components);
+               }
             }
 
             if (long_if)
@@ -1783,10 +1813,25 @@ lower_buffer_image_raw(nir_shader *s,
                }
 
                nir_def *res = nir_trim_vector(&b, raw4, data_comps);
-               if (sparse)
-                  res = nir_pad_vector_imm_int(&b, res, AGX_RESIDENT,
-                                               intr->def.num_components);
-               fast_val = res;
+               fast_val = sparse
+                             ? nir_pad_vector_imm_int(&b, res, AGX_RESIDENT,
+                                                      intr->def.num_components)
+                             : res;
+
+               /* Only a long view can be sparse here: hk_texel_raw_mode()
+                * leaves short sparse views to lower_buffer_image(). So keep
+                * the residency word out of the reads of short views. */
+               if (long_in_fast_raw && options->sparse_buffer_residency) {
+                  nir_def *long_view =
+                     format_long_kind
+                        ? nir_ieq_imm(&b, raw_word, format_long_kind)
+                        : is_long_32bit_raw_kind(&b, raw_word);
+                  nir_if *nif = nir_push_if(&b, long_view);
+                  nir_def *masked = mask_raw_storage_load(
+                     &b, desc, view_coord, raw_valid, res, sparse, options);
+                  nir_pop_if(&b, nif);
+                  fast_val = nir_if_phi(&b, masked, fast_val);
+               }
             }
          }
 
