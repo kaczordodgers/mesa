@@ -83,7 +83,7 @@ sample_id(int4 c, uint samples)
 KERNEL(32)
 libagx_decompress(constant struct libagx_decompress_images *images,
                   global uint64_t *metadata, uint64_t tile_uncompressed,
-                  uint32_t metadata_layer_stride_tl, uint32_t layer_stride_sa,
+                  uint32_t metadata_layer_stride_tl,
                   uint16_t metadata_width_tl, uint16_t metadata_height_tl,
                   uint log2_samples__3 /* 1x, 2x, 4x */)
 {
@@ -140,18 +140,12 @@ libagx_decompress(constant struct libagx_decompress_images *images,
                                   ACCESS_NON_READABLE, nir_type_uint32);
       } else {
          int4 dec_px = decompose_px(c_sa, samples);
-         /* Multisampled stores address the linear buffer PBE by sample index.
-          * Lowering a formatless layered MS store would divide the byte layer
-          * stride by PIPE_FORMAT_NONE's block size (1), striding layers by
-          * blocksize_B too far; compute the in-layer index and add the exact
-          * sample layer stride here.
-          */
+         /* Multisampled stores address the linear buffer PBE by sample index */
          uint index_sa =
             (uint)libagx_image_texel_address(&images->uncompressed,
                                              convert_uint4(dec_px),
                                              sample_id(c_sa, samples), 1,
-                                             false, true, false, true) +
-            (layer * layer_stride_sa);
+                                             false, true, true, true);
          int4 coord2d = (int4)(index_sa % AGX_TEXTURE_BUFFER_WIDTH,
                                index_sa / AGX_TEXTURE_BUFFER_WIDTH, 0, 0);
 

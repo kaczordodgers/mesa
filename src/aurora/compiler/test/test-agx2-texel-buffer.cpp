@@ -196,6 +196,25 @@ struct Agx2BufferEvaluator {
             case nir_op_pack_32_2x16_split:
                result[c] = (src(0) & 0xffffu) | ((src(1) & 0xffffu) << 16);
                break;
+            case nir_op_unpack_32_2x16:
+               result[c] = (scalar(alu->src[0].src.ssa,
+                                   alu->src[0].swizzle[0]) >> (16 * c)) & 0xffffu;
+               break;
+            case nir_op_pack_32_2x16:
+               for (unsigned i = 0; i < 2; ++i) {
+                  result[c] |= (scalar(alu->src[0].src.ssa,
+                                       alu->src[0].swizzle[i]) & 0xffffu) << (16 * i);
+               }
+               break;
+            case nir_op_extract_u16:
+               result[c] = (src(0) >> (16 * src(1))) & 0xffffu;
+               break;
+            case nir_op_interleave:
+               for (unsigned i = 0; i < 16; ++i) {
+                  result[c] |= ((src(0) >> i) & 1) << (2 * i);
+                  result[c] |= ((src(1) >> i) & 1) << (2 * i + 1);
+               }
+               break;
             case nir_op_unpack_64_2x32_split_x:
                result[c] = src(0) & 0xffffffffu;
                break;
@@ -660,5 +679,60 @@ TEST(Agx2TexelBuffer, StorageTexelBufferLoadAndStoreBounds)
       EXPECT_EQ(eval.last_img_store_x, store_eff % AGX_TEXTURE_BUFFER_WIDTH);
       EXPECT_EQ(eval.last_img_store_y, store_eff / AGX_TEXTURE_BUFFER_WIDTH);
       ralloc_free(ib.shader);
+   }
+}
+
+/* OpenGL allows stores to a writeonly image without a format qualifier. The
+ * index of the sample must not depend on whether the shader has the format. */
+TEST(Agx2MultisampledStore, LayeredIndexDoesNotNeedTheFormat)
+{
+   const uint32_t tile_px = 16, aligned_width_px = 48;
+   const uint32_t layer_stride_px = 3 * 4096;
+   const uint32_t x = 37, y = 21, sample = 3;
+
+   /* Tile (2, 1), and (5, 5) inside of it */
+   const uint32_t pixel = 16 * aligned_width_px + 32 * tile_px + 0x33;
+
+   for (enum pipe_format format :
+        {PIPE_FORMAT_NONE, PIPE_FORMAT_R32_UINT, PIPE_FORMAT_R32G32B32A32_UINT}) {
+      for (uint32_t layer : {0u, 1u, 7u}) {
+         SCOPED_TRACE(::testing::Message()
+                      << "format=" << format << " layer=" << layer);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "agx2_ms_array_store");
+         nir_def *zero = nir_imm_int(&b, 0);
+         nir_bindless_image_store(
+            &b, nir_imm_int(&b, AGX_TEXTURE_LENGTH),
+            nir_imm_ivec4(&b, x, y, layer, 0), nir_imm_int(&b, sample),
+            nir_imm_ivec4(&b, 7, 0, 0, 0), zero,
+            .image_dim = GLSL_SAMPLER_DIM_MS, .image_array = true,
+            .format = format, .src_type = nir_type_uint32);
+         EXPECT_TRUE(agx_nir_lower_multisampled_image_store(b.shader));
+         nir_validate_shader(b.shader, "after multisampled store lowering");
+
+         struct AGX_PBE pbe = {AGX_PBE_header};
+         pbe.dimension = AGX_TEXTURE_DIMENSION_2D;
+         pbe.layout = AGX_LAYOUT_LINEAR;
+         pbe.buffer = Agx2BufferEvaluator::DATA_BASE;
+         pbe.width = AGX_TEXTURE_BUFFER_WIDTH;
+         pbe.height = 64;
+         pbe.layers = 1;
+         pbe.levels = 1;
+         pbe.aligned_width_msaa_sw = aligned_width_px;
+         pbe.sample_count_log2_sw = 2;
+         pbe.tile_width_sw = tile_px;
+         pbe.tile_height_sw = tile_px;
+         pbe.layer_stride_msaa_sw = layer_stride_px;
+
+         Agx2BufferEvaluator eval;
+         AGX_PBE_pack(eval.pbe_desc.opaque, &pbe);
+         eval.eval_list(&nir_shader_get_entrypoint(b.shader)->body);
+
+         const uint32_t index = (pixel + layer * layer_stride_px) * 4 + sample;
+         EXPECT_EQ(eval.img_stores, 1u);
+         EXPECT_EQ(eval.last_img_store_x, index % AGX_TEXTURE_BUFFER_WIDTH);
+         EXPECT_EQ(eval.last_img_store_y, index / AGX_TEXTURE_BUFFER_WIDTH);
+         ralloc_free(b.shader);
+      }
    }
 }

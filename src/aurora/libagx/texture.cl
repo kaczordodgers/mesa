@@ -227,7 +227,8 @@ libagx_image_texel_address(constant const struct agx_pbe_packed *ptr,
 
    if (is_layered) {
       total_px += coord[is_1d ? 1 : 2] *
-                  ((d.layer_stride_sw / bytes_per_sample_B) >> samples_log2);
+                  (is_msaa ? d.layer_stride_msaa_sw
+                           : (d.layer_stride_sw / bytes_per_sample_B));
    }
 
    uint total_sa = (total_px << samples_log2) + sample_idx;

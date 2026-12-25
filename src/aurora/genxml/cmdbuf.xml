@@ -286,6 +286,9 @@
     <field name="Tile width (sw)" size="4" start="155" type="uint" modifier="log2"/>
     <field name="Tile height (sw)" size="4" start="159" type="uint" modifier="log2"/>
     <field name="Layer stride (sw)" size="27" start="163" type="uint" modifier="shr(7)"/>
+    <!-- Multisampled images count the layer stride in pixels instead, so that
+         a store does not need to know the format. -->
+    <field name="Layer stride MSAA (sw)" size="29" start="163" type="uint"/>
     <field name="Buffer offset (sw)" size="32" start="128" type="uint"/>
   </struct>
 

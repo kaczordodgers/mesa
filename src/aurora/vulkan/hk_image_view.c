@@ -905,7 +905,10 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
             cfg.tile_width_sw = tile_size.width_el;
             cfg.tile_height_sw = tile_size.height_el;
 
-            cfg.layer_stride_sw = layout->layer_stride_B;
+            if (msaa)
+               cfg.layer_stride_msaa_sw = ail_get_layer_stride_px(layout);
+            else
+               cfg.layer_stride_sw = layout->layer_stride_B;
          }
       }
 

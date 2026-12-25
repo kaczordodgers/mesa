@@ -2904,16 +2904,19 @@ image_texel_address(nir_builder *b, nir_intrinsic_instr *intr,
 
    nir_def *coord = intr->src[1].ssa;
 
-   /* For atomics, we always infer the format. Formatless multisampled image
-    * stores use the return_index path, which only ignores the block size on
-    * non-layered images (layered images divide layer_stride_sw by it).
+   /* For atomics, we always infer the format. Multisampled image stores can be
+    * formatless. They use the return_index path, which needs the block size
+    * only to divide the byte layer stride of Gen9 and Gen10. The AGX2 sideband
+    * has the layer stride of multisampled images in pixels.
     */
    enum pipe_format format = nir_intrinsic_format(intr);
    enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
    bool layered = nir_intrinsic_image_array(intr) ||
                   (dim == GLSL_SAMPLER_DIM_CUBE) ||
                   (dim == GLSL_SAMPLER_DIM_3D);
-   assert((return_index && !layered) || format != PIPE_FORMAT_NONE);
+   assert(format != PIPE_FORMAT_NONE ||
+          (return_index &&
+           (!layered || (dim == GLSL_SAMPLER_DIM_MS && !gen9 && !gen10))));
 
    nir_def *blocksize_B = nir_imm_int(b, util_format_get_blocksize(format));
 

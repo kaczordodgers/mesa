@@ -87,7 +87,8 @@ agx_pbe_agx2_valid(const struct AGX_PBE *p)
           util_is_power_of_two_nonzero(p->tile_height_sw) &&
           util_logbase2(p->tile_height_sw) <= 15u &&
           (p->layer_stride_sw & 0x7fu) == 0 &&
-          (p->layer_stride_sw >> 7) <= 0x7ffffffull;
+          (p->layer_stride_sw >> 7) <= 0x7ffffffull &&
+          p->layer_stride_msaa_sw < (1u << 29);
 }
 
 bool
@@ -558,6 +559,7 @@ agx_pack_native_pbe(enum agx_descriptor_generation generation,
        legacy->level_offset_sw || legacy->aligned_width_msaa_sw ||
        legacy->sample_count_log2_sw || legacy->tile_width_sw != 1 ||
        legacy->tile_height_sw != 1 || legacy->layer_stride_sw ||
+       legacy->layer_stride_msaa_sw ||
        legacy->buffer_offset_sw)
       return false;
 

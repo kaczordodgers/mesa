@@ -2820,12 +2820,17 @@ agx_batch_upload_pbe_internal(struct agx_batch *batch,
             cfg.tile_width_sw = tile_size.width_el;
             cfg.tile_height_sw = tile_size.height_el;
 
-            cfg.layer_stride_sw = tex->layout.layer_stride_B;
+            if (util_res_sample_count(&tex->base.b) > 1)
+               cfg.layer_stride_msaa_sw = ail_get_layer_stride_px(&tex->layout);
+            else
+               cfg.layer_stride_sw = tex->layout.layer_stride_B;
          }
       }
    }
 
    if (native_emrt) {
+      const uint64_t layer_stride_B = tex->layout.layer_stride_B;
+
       /* Keep software addressing out of the Gen10 packet. The shader reads
        * this private tail through the same96-byte eMRT ABI as Gen9, while
        * the texture and PBE themselves retain their Gen10 encodings. */
@@ -2836,14 +2841,14 @@ agx_batch_upload_pbe_internal(struct agx_batch *batch,
           !util_is_power_of_two_nonzero(cfg.tile_height_sw) ||
           util_logbase2(cfg.tile_width_sw) > 15 ||
           util_logbase2(cfg.tile_height_sw) > 15 ||
-          !cfg.layer_stride_sw || (cfg.layer_stride_sw & 127) ||
-          (cfg.layer_stride_sw >> 7) > 0x7ffffffu ||
+          !layer_stride_B || (layer_stride_B & 127) ||
+          (layer_stride_B >> 7) > 0x7ffffffu ||
           (cfg.sample_count_log2_sw != 1 && cfg.sample_count_log2_sw != 2))
          return false;
 
       uint64_t sw = ((uint64_t)util_logbase2(cfg.tile_width_sw) << 27) |
                     ((uint64_t)util_logbase2(cfg.tile_height_sw) << 31) |
-                    ((uint64_t)(cfg.layer_stride_sw >> 7) << 35) |
+                    ((layer_stride_B >> 7) << 35) |
                     ((uint64_t)cfg.sample_count_log2_sw << 62);
       uint32_t width = cfg.aligned_width_msaa_sw;
       memcpy(native_emrt + AGX_G17P_IMAGE_ATOMIC_SW_OFFSET, &sw, sizeof(sw));
@@ -2854,7 +2859,7 @@ agx_batch_upload_pbe_internal(struct agx_batch *batch,
       /* These log2-encoded dimensions have neutral semantic value1. */
       cfg.tile_width_sw = 1;
       cfg.tile_height_sw = 1;
-      cfg.layer_stride_sw = 0;
+      cfg.layer_stride_msaa_sw = 0;
    }
 
    /* Gallium has always refused a store through an sRGB view on G18G. */

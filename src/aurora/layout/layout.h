@@ -304,6 +304,19 @@ ail_get_blocksize_B(const struct ail_layout *layout)
    return util_format_get_blocksize(layout->format);
 }
 
+/* Layer stride in pixels, each with all of its samples. Only for images without
+ * mipmaps, whose layers hold a whole number of pixels.
+ */
+static inline uint32_t
+ail_get_layer_stride_px(const struct ail_layout *layout)
+{
+   unsigned pixel_B = ail_get_blocksize_B(layout) * layout->sample_count_sa;
+
+   assert(layout->levels == 1);
+   assert((layout->layer_stride_B % pixel_B) == 0);
+   return layout->layer_stride_B / pixel_B;
+}
+
 static inline uint64_t
 ail_get_twiddled_block_B(const struct ail_layout *layout, unsigned level,
                          uint32_t x_px, uint32_t y_px, uint32_t z_px)
