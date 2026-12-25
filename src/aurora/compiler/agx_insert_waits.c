@@ -40,6 +40,28 @@ async_can_cross_tg_barrier(const agx_instr *I)
    }
 }
 
+/*
+ * Image loads are not ordered with later writes: a write to the same texel can
+ * land before the texture unit has read it, and the load then returns the new
+ * value. Loads of images that no store of the shader can write
+ * (memory_can_reorder) do not have that hazard.
+ */
+static bool
+is_ordered_image_load(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_IMAGE_LOAD && !I->memory_can_reorder;
+}
+
+/* Image atomics are lowered to device atomics, and a device store can write a
+ * texel buffer or image through an aliasing declaration.
+ */
+static bool
+must_follow_image_loads(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_IMAGE_WRITE || I->op == AGX_OPCODE_ATOMIC ||
+          I->op == AGX_OPCODE_DEVICE_STORE;
+}
+
 struct slot {
    /* Set of registers this slot is currently writing */
    BITSET_DECLARE(writes, AGX_NUM_REGS);
@@ -51,6 +73,11 @@ struct slot {
 
    /* Whether a threadgroup barrier must wait for this slot. */
    bool drain_on_tg_barrier;
+
+   /* Whether a write to memory must wait for this slot, because it holds an
+    * image load that the write may alias.
+    */
+   bool ordered_image_load;
 };
 
 /*
@@ -211,6 +238,14 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
             }
          }
 
+         /* Check for write-after-read of image memory */
+         if (must_follow_image_loads(I)) {
+            for (unsigned slot = 0; slot < ARRAY_SIZE(slots); ++slot) {
+               if (slots[slot].nr_pending && slots[slot].ordered_image_load)
+                  wait_mask |= BITSET_BIT(slot);
+            }
+         }
+
          /* Check for barriers */
          if (I->op == AGX_OPCODE_THREADGROUP_BARRIER) {
             for (unsigned slot = 0; slot < ARRAY_SIZE(slots); ++slot) {
@@ -317,6 +352,7 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
          BITSET_ZERO(slots[slot].writes);
          slots[slot].nr_pending = 0;
          slots[slot].drain_on_tg_barrier = false;
+         slots[slot].ordered_image_load = false;
          slot_min_use[slot] = UINT_MAX;
       }
 
@@ -333,6 +369,9 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
 
          if (!async_can_cross_tg_barrier(I))
             slots[I->scoreboard].drain_on_tg_barrier = true;
+
+         if (is_ordered_image_load(I))
+            slots[I->scoreboard].ordered_image_load = true;
 
          slots[I->scoreboard].nr_pending++;
          if (smart_waits && my_use < slot_min_use[I->scoreboard])

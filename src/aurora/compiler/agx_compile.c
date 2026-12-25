@@ -3855,8 +3855,8 @@ agx_emit_image_load(agx_builder *b, agx_index dst, nir_intrinsic_instr *intr)
     * declaration) together mean no store of this shader can write what the
     * load reads, so the M5 copy schedule may move it across them. M5 encodes
     * the read as a native SMP, which Apple's compiler issues ahead of earlier
-    * image writes (native725 vs_copy). AGX3 also drops the load from the
-    * writes that wait for in-flight image loads (agx3_pack_binary.c).
+    * image writes (native725 vs_copy). The load also drops out of the reads
+    * that later writes wait for (agx3_pack_binary.c, agx_insert_waits.c).
     *
     * This relies on nir_opt_access running before
     * nir_lower_image_atomics_to_global, as it does today: hk_lower_nir_ex()
@@ -3867,7 +3867,6 @@ agx_emit_image_load(agx_builder *b, agx_index dst, nir_intrinsic_instr *intr)
     * image, and the atomic would no longer wait for them. */
    const enum gl_access_qualifier access = nir_intrinsic_access(intr);
    I->memory_can_reorder =
-      agx_isa_is_agx3(b->shader->key->dev.encoding) &&
       (access & ACCESS_CAN_REORDER) && (access & ACCESS_RESTRICT) &&
       !nir_is_coherent(intr);
    const bool widen_g18g_rgba =

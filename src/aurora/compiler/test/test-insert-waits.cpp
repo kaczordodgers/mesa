@@ -95,6 +95,70 @@ TEST_F(InsertWaits, ReorderableDeviceLoadDrainsAtMemoryBarrier)
    EXPECT_EQ(count_waits_before(blk, use), 1u);
 }
 
+/* Two image loads are in flight when WRITE runs, which uses neither result. */
+enum class Write { Image, Atomic, DeviceStore, Local };
+
+static void
+check_write_after_image_loads(void *mem_ctx, Write kind, bool can_reorder,
+                              unsigned expected_waits)
+{
+   agx_builder *b = agx_test_builder(mem_ctx);
+   agx_block *blk = agx_start_block(b->shader);
+
+   agx_index data = agx_register(0, AGX_SIZE_32);
+   agx_index coords = agx_register(4, AGX_SIZE_32);
+   agx_index addr = agx_uniform(0, AGX_SIZE_64);
+   agx_instr *load = NULL;
+
+   for (unsigned i = 0; i < 2; ++i) {
+      load = agx_image_load_to(b, agx_register(8 + (2 * i), AGX_SIZE_32),
+                               coords, agx_zero(), agx_zero(), agx_immediate(0),
+                               agx_immediate(0), agx_null(), AGX_DIM_2D,
+                               AGX_LOD_MODE_AUTO_LOD, 0x1, false, false, false);
+      load->mask = 0x1;
+      load->memory_can_reorder = can_reorder;
+   }
+
+   agx_instr *write = NULL;
+   switch (kind) {
+   case Write::Image:
+      write = agx_image_write(b, data, coords, agx_zero(), agx_zero(),
+                              agx_immediate(0), AGX_DIM_2D, false);
+      break;
+   case Write::Atomic:
+      write = agx_atomic_to(b, agx_null(), data, addr, agx_immediate(0),
+                            AGX_ATOMIC_OPC_XCHG);
+      break;
+   case Write::DeviceStore:
+      write = agx_device_store(b, data, addr, agx_immediate(0), AGX_FORMAT_I32,
+                               0x1, 0, false);
+      break;
+   case Write::Local:
+      write = agx_local_store(b, data, agx_immediate(0), agx_immediate(0),
+                              AGX_FORMAT_I32, 0x1);
+      break;
+   }
+
+   agx_insert_waits(b->shader);
+   EXPECT_EQ(count_waits_before(blk, write), expected_waits);
+}
+
+TEST_F(InsertWaits, MemoryWritesFollowImageLoads)
+{
+   /* The loads use both slots. */
+   check_write_after_image_loads(mem_ctx, Write::Image, false, 2);
+   check_write_after_image_loads(mem_ctx, Write::Atomic, false, 2);
+   check_write_after_image_loads(mem_ctx, Write::DeviceStore, false, 2);
+}
+
+TEST_F(InsertWaits, WritesPassImageLoadsTheyCannotAlias)
+{
+   check_write_after_image_loads(mem_ctx, Write::Image, true, 0);
+   check_write_after_image_loads(mem_ctx, Write::Atomic, true, 0);
+   check_write_after_image_loads(mem_ctx, Write::DeviceStore, true, 0);
+   check_write_after_image_loads(mem_ctx, Write::Local, false, 0);
+}
+
 static agx_instr *
 emit_reg_load(agx_builder *b, unsigned reg_16)
 {
