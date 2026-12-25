@@ -486,6 +486,66 @@ check_reset_reuse(VkQueryType type, unsigned flags)
    PROC(DestroyQueryPool)(device, q, NULL);
 }
 
+/* In a multiview pass a timestamp takes one query per view. The first gets the
+ * time, the others are zeroed and marked available by a compute stream, which
+ * must follow the reset of the queries: erased by it, they never become
+ * available. The reset is in the same command buffer, or in an earlier one of
+ * the submission. */
+static void
+check_multiview_timestamp_reset(bool separate)
+{
+   const VkQueryPoolCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+      .queryType = VK_QUERY_TYPE_TIMESTAMP,
+      .queryCount = 4,
+   };
+   VkQueryPool q;
+   CHECK(PROC(CreateQueryPool)(device, &info, NULL, &q) == VK_SUCCESS);
+
+   VkCommandBuffer cb[2];
+   cb[0] = begin(separate ? "multiview stamp, 2 CBs" : "multiview stamp");
+   PROC(CmdResetQueryPool)(cb[0], q, 0, 4);
+   VK_FROM_HANDLE(hk_cmd_buffer, first, cb[0]);
+   const struct hk_cs *reset = first->current_cs.cs;
+   CHECK(reset && (reset->sync.kind & HK_SYNC_QRESET));
+   if (separate) {
+      CHECK(PROC(EndCommandBuffer)(cb[0]) == VK_SUCCESS);
+      cb[1] = begin(case_name);
+   } else {
+      /* This timestamp ends the stream of the reset. */
+      PROC(CmdWriteTimestamp2)(cb[0], VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, q,
+                               0);
+      cb[1] = cb[0];
+   }
+
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb[1]);
+   begin_rendering(cb[1], 0x3);
+   PROC(CmdWriteTimestamp2)(cb[1], VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, q, 1);
+   const struct hk_cs *zero = cmd->current_cs.cs;
+   CHECK(zero && zero->stats.cmds);
+   PROC(CmdEndRendering)(cb[1]);
+   CHECK(PROC(EndCommandBuffer)(cb[1]) == VK_SUCCESS);
+
+   struct hk_queue *queue = calloc(1, sizeof(*queue));
+   CHECK(queue);
+   queue->sync.exact_prior = true;
+   struct hk_cmd_buffer *cmds[] = {first, cmd};
+   CHECK(hk_sync_resolve_submit(queue, cmds, separate ? 2 : 1, false, false, 0,
+                                NULL));
+   free(queue);
+
+   /* A barrier waits for the commands with a lower index. */
+   const uint16_t barrier = zero->sync.resolved.barrier[HK_SYNC_CDM];
+   const bool ok = zero == reset ||
+                   (barrier != DRM_ASAHI_BARRIER_NONE &&
+                    barrier >= reset->sync.resolved.index);
+   printf("%s %-24s zeroes %s the reset\n", ok ? "ok  " : "FAIL", case_name,
+          ok ? "follow" : "may run before");
+   failed |= !ok;
+   PROC(FreeCommandBuffers)(device, pool, separate ? 2 : 1, cb);
+   PROC(DestroyQueryPool)(device, q, NULL);
+}
+
 /* The size of an acceleration structure. Consecutive queries share a store on
  * native AGX3. */
 static void
@@ -943,6 +1003,8 @@ main(void)
       check_reset_reuse(reused[i], REUSE_AFTER_RENDER | REUSE_OTHER_QUERY);
       check_reset_reuse(reused[i], REUSE_AFTER_RENDER | REUSE_IN_RENDER);
    }
+   check_multiview_timestamp_reset(false);
+   check_multiview_timestamp_reset(true);
    if (has_as)
       check_acceleration_structure_size();
    check_event();

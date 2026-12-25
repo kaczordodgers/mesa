@@ -1885,6 +1885,11 @@ hk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
             vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
             return;
          }
+         /* Like the timestamp itself, the zeroes must follow the earlier resets
+          * of timestamp queries, which no other compute work waits for: a
+          * reset that lands after them leaves the queries unavailable. */
+         if (!hk_sync_get_cs_for_scope(cmd, HK_SYNC_QRESET))
+            return;
          emit_zero_queries(cmd, pool, query + 1, num_queries - 1, true);
       }
    }
