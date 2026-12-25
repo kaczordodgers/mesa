@@ -147,13 +147,15 @@ run(unsigned mode)
    struct vk_device *dev = &f.dev->vk;
    vk_object_base_init(dev, &dev->base, VK_OBJECT_TYPE_DEVICE);
    dev->_lost.reported = true;
-   f.dev->dev.chip = mode == 4   ? AGX_CHIP_G17P
-                     : mode == 5 ? AGX_CHIP_G15S
-                     : mode == 6 ? AGX_CHIP_G16G
-                     : mode == 7 ? AGX_CHIP_G15G
-                     : mode == 8 ? AGX_CHIP_G18G
-                     : mode == 9 ? AGX_CHIP_G15C
-                                 : AGX_CHIP_G17C;
+   f.dev->dev.chip = mode == 4    ? AGX_CHIP_G17P
+                     : mode == 5  ? AGX_CHIP_G15S
+                     : mode == 6  ? AGX_CHIP_G16G
+                     : mode == 7  ? AGX_CHIP_G15G
+                     : mode == 8  ? AGX_CHIP_G18G
+                     : mode == 9  ? AGX_CHIP_G15C
+                     : mode == 10 ? AGX_CHIP_G13G
+                     : mode == 11 ? AGX_CHIP_G14G
+                                  : AGX_CHIP_G17C;
    f.dev->dev.ops.bo_bind = bo_bind;
    f.dev->dev.sparse_ro_offset = 1ull << 38;
    struct agx_va va = {.addr = 0x10000};
@@ -213,7 +215,7 @@ main(void)
 {
    CHECK(mtx_init(&lock, mtx_plain) == thrd_success);
    CHECK(cnd_init(&cond) == thrd_success);
-   for (unsigned mode = 0; mode < 10; mode++)
+   for (unsigned mode = 0; mode < 12; mode++)
       run(mode);
    cnd_destroy(&cond);
    mtx_destroy(&lock);
