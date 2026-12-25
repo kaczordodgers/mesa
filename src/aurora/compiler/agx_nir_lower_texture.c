@@ -1642,9 +1642,29 @@ lower_buffer_image_raw(nir_shader *s,
                for (unsigned i = 0; i < data_comps; ++i)
                   comps[i] =
                      nir_u2uN(&b, nir_channel(&b, raw4, i), intr->def.bit_size);
-               if (sparse)
+               nir_def *resident = NULL;
+               if (options->sparse_buffer_residency) {
+                  nir_def *sparse_word = load_buffer_residency_word(&b, desc);
+                  nir_def *sparse_oob =
+                     raw_valid ? nir_inot(&b, raw_valid) : NULL;
+                  nir_def *data_vec = nir_vec(&b, comps, data_comps);
+                  nir_def *masked = mask_unbound_buffer_texel(
+                     &b, desc, sparse_word, view_coord, sparse_oob, data_vec,
+                     sparse ? &resident : NULL, options);
+                  for (unsigned i = 0; i < data_comps; ++i)
+                     comps[i] = nir_channel(&b, masked, i);
+               }
+               if (sparse) {
                   comps[data_comps] =
-                     nir_imm_intN_t(&b, AGX_RESIDENT, intr->def.bit_size);
+                     resident
+                        ? nir_u2uN(
+                             &b,
+                             nir_bcsel(&b, resident,
+                                       nir_imm_int(&b, AGX_RESIDENT),
+                                       nir_imm_int(&b, AGX_RESIDENT ^ 1)),
+                             intr->def.bit_size)
+                        : nir_imm_intN_t(&b, AGX_RESIDENT, intr->def.bit_size);
+               }
                long_val = nir_vec(&b, comps, intr->def.num_components);
             }
 
