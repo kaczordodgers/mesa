@@ -4390,6 +4390,14 @@ if with_tests
     timeout : 30, suite : ['asahi'])
 
   # Runs on a device under the no-op DRM shim (src/aurora/meson.build).
+  hk_variable_count_pool_device_test = executable(
+    'hk_variable_count_pool_device_test',
+    files('tests/test-hk-variable-count-pool-device.c'),
+    include_directories : [inc_include, inc_src],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args])
+
+  # Runs on a device under the no-op DRM shim (src/aurora/meson.build).
   hk_descriptor_chain_device_test = executable(
     'hk_descriptor_chain_device_test',
     files('tests/test-hk-descriptor-chain-device.c'),

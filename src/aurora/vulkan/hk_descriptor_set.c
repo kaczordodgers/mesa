@@ -3036,6 +3036,7 @@ hk_CreateDescriptorPool(VkDevice _device,
     * for any valid binding layout or allocation order from the pool. */
    uint64_t bo_size = 0;
    uint32_t max_align = 0;
+   uint32_t max_stride = 0;
    uint64_t misalign_bindings[7] = {0};
    uint64_t align_bindings[7] = {0};
    uint64_t iub_bytes = 0;
@@ -3061,6 +3062,7 @@ hk_CreateDescriptorPool(VkDevice _device,
          return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
       }
       max_align = MAX2(max_align, alignment);
+      max_stride = MAX2(max_stride, stride);
 
       const uint64_t count = pCreateInfo->pPoolSizes[i].descriptorCount;
       if (stride == 0 || count == 0)
@@ -3125,14 +3127,18 @@ hk_CreateDescriptorPool(VkDevice _device,
     * ensure that we don't end up with unaligned data access in any shaders.
     * Allocate enough extra space that we can chop it into maxSets pieces and
     * align each one of them to HK_MIN_UBO_ALIGNMENT.
+    *
+    * A set with a variable descriptor count also takes one descriptor more
+    * than it was asked for (hk_descriptor_set_create()). The pool does not
+    * know which sets those are, so allow for one in each.
     */
-   const uint64_t set_align_pad =
-      (uint64_t)HK_MIN_UBO_ALIGNMENT * pCreateInfo->maxSets;
-   if (set_align_pad > UINT64_MAX - bo_size) {
+   const uint64_t set_pad =
+      ((uint64_t)HK_MIN_UBO_ALIGNMENT + max_stride) * pCreateInfo->maxSets;
+   if (set_pad > UINT64_MAX - bo_size) {
       hk_destroy_descriptor_pool(dev, pAllocator, pool);
       return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
    }
-   bo_size += set_align_pad;
+   bo_size += set_pad;
 
    if (bo_size) {
       if (bo_size > SIZE_MAX - (AIL_PAGESIZE - 1)) {
