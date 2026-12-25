@@ -4,6 +4,7 @@
  */
 
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <cstdint>
 #include <unordered_map>
 #include <vector>
@@ -315,6 +316,85 @@ TEST(RunLengthThreshold, NegativeMultiUseMaxAndShortChain)
       EXPECT_FALSE(agx_nir_opt_run_length_threshold(b.shader));
       ralloc_free(b.shader);
    }
+}
+
+/* Build an n-step chain with max >= k, run the pass and compare the result with
+ * the serial definition for every run of k at every offset. With start_loaded
+ * the run and the maximum start from loaded values rather than from step 0. */
+static void
+check_long_chain(unsigned n, unsigned k, bool start_loaded, bool expect_rewrite)
+{
+   SCOPED_TRACE(testing::Message()
+                << "n=" << n << " k=" << k << " start_loaded=" << start_loaded);
+   ASSERT_LT(n, 64u);
+
+   nir_builder b =
+      nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL, "long_chain");
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *c[64];
+   for (unsigned i = 0; i < n; ++i) {
+      nir_def *v = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, base, i * 4),
+                                   .align_mul = 4);
+      c[i] = nir_ine_imm(&b, v, 0);
+   }
+
+   nir_def *run0 = NULL, *max0 = NULL, *run, *mx;
+   unsigned first = 0;
+   if (start_loaded) {
+      run = run0 = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, base, 256),
+                                   .align_mul = 4);
+      mx = max0 = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, base, 260),
+                                  .align_mul = 4);
+   } else {
+      run = mx = nir_b2i32(&b, c[0]);
+      first = 1;
+   }
+   for (unsigned i = first; i < n; ++i) {
+      run = nir_bcsel(&b, c[i], nir_iadd_imm(&b, run, 1), nir_imm_int(&b, 0));
+      mx = nir_imax(&b, mx, run);
+   }
+   nir_def *hit = nir_b2i32(&b, nir_ige_imm(&b, mx, k));
+   nir_store_global(&b, hit, base, .write_mask = 1, .align_mul = 4);
+
+   EXPECT_EQ(agx_nir_opt_run_length_threshold(b.shader), expect_rewrite);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "after long_chain");
+
+   for (unsigned len = k - 1; len <= k; ++len) {
+      for (unsigned start = 0; start + len <= n; ++start) {
+         for (unsigned init = 0; init <= (start_loaded ? k : 0); ++init) {
+            const uint64_t pat = ((UINT64_C(1) << len) - 1u) << start;
+            std::unordered_map<const nir_def *, uint64_t> vals;
+            unsigned ref_run = init, ref_max = init;
+            for (unsigned i = 0; i < n; ++i) {
+               const bool bit = (pat >> i) & 1u;
+               vals[c[i]] = bit;
+               ref_run = bit ? ref_run + 1 : 0;
+               ref_max = std::max(ref_max, ref_run);
+            }
+            if (start_loaded)
+               vals[run0] = vals[max0] = init;
+            EXPECT_EQ(eval_nir_def(hit, vals), ref_max >= k ? 1u : 0u)
+               << "pat=0x" << std::hex << pat << " init=" << init;
+         }
+      }
+   }
+
+   ralloc_free(b.shader);
+}
+
+TEST(RunLengthThreshold, ChainLongerThanTheMask)
+{
+   check_long_chain(32, 4, false, true);
+   check_long_chain(33, 4, false, false);
+   check_long_chain(34, 4, false, false);
+   check_long_chain(40, 4, false, false);
+}
+
+TEST(RunLengthThreshold, ChainWithLoadedStart)
+{
+   check_long_chain(31, 4, true, false);
+   check_long_chain(32, 4, true, false);
 }
 
 } // namespace

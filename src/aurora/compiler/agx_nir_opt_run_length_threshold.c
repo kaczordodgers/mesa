@@ -291,7 +291,7 @@ extract_run_chain(nir_def *max_def, struct run_cond *conds_out,
    nir_def *cur_max = max_def;
    nir_def *expected_run = NULL;
 
-   while (count < MAX_RUN_LEN) {
+   while (true) {
       nir_scalar ms = nir_scalar_chase_movs(nir_get_scalar(cur_max, 0));
       if (!nir_scalar_is_alu(ms) || ms.def->num_components != 1)
          return false;
@@ -341,13 +341,16 @@ extract_run_chain(nir_def *max_def, struct run_cond *conds_out,
 
       rev[count++] = step_cond;
 
+      /* The base step below still needs a slot. Without one the chain is longer
+       * than the mask, or starts from values that are not a base step. */
+      if (count >= MAX_RUN_LEN)
+         return false;
+
       if (has_folded_base) {
          struct run_cond base_cond = {0};
          if (!match_max_base(prev_max, &base_cond) ||
              base_cond.def != folded_base.def ||
              base_cond.invert != folded_base.invert)
-            return false;
-         if (count >= MAX_RUN_LEN)
             return false;
          rev[count++] = base_cond;
          break;
@@ -360,8 +363,6 @@ extract_run_chain(nir_def *max_def, struct run_cond *conds_out,
           match_max_base(prev_max, &base_max) &&
           base_run.def == base_max.def &&
           base_run.invert == base_max.invert) {
-         if (count >= MAX_RUN_LEN)
-            return false;
          rev[count++] = base_run;
          break;
       }
@@ -370,7 +371,7 @@ extract_run_chain(nir_def *max_def, struct run_cond *conds_out,
       expected_run = prev_run;
    }
 
-   if (count < MIN_RUN_LEN || count > MAX_RUN_LEN)
+   if (count < MIN_RUN_LEN)
       return false;
 
    for (unsigned i = 0; i < count; ++i)
