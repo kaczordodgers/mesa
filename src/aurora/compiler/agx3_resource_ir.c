@@ -205,8 +205,16 @@ agx3_resource_lower(const struct agx3_resource_value *values, size_t value_count
    /* Intervals are placed in order of their first instruction. The consumed
     * prefix of order[] keeps the placed ones that can still matter: those live
     * at, or not known to be complete by, the interval being placed.
+    *
+    * An interval that is over, but not known to be complete by the last one,
+    * costs a wait from here on. A long shader has thousands of those, so they
+    * leave order[] and are only counted: started[h] of them start below half h
+    * and ended[h] end at or below it.
     */
    size_t nr_active = 0;
+   const uint32_t last_first = value_count ? order[value_count - 1].first : 0;
+   uint32_t started[AGX3_SLOT_RESOURCE_HALVES + 1] = {0};
+   uint32_t ended[AGX3_SLOT_RESOURCE_HALVES + 1] = {0};
    for (size_t i = 0; i < value_count; ++i) {
       struct interval L = order[i];
       const struct agx3_resource_value *V = &values[L.value];
@@ -221,12 +229,19 @@ agx3_resource_lower(const struct agx3_resource_value *values, size_t value_count
          /* Inputs must coexist with outputs at one instruction. Completion of
           * asynchronous inputs is enforced later by the scoreboard.
           */
-         if (L.first <= P.last)
+         if (L.first <= P.last) {
             count_candidates(conflict_delta, P.base, P.halves, L.halves, shift);
-         else if (L.first <= P.completion_last)
-            count_candidates(cost_delta, P.base, P.halves, L.halves, shift);
-         else
+         } else if (last_first <= P.completion_last) {
+            for (unsigned h = P.base + 1; h <= capacity; ++h)
+               started[h]++;
+            for (unsigned h = P.base + P.halves; h <= capacity; ++h)
+               ended[h]++;
             continue;
+         } else if (L.first <= P.completion_last) {
+            count_candidates(cost_delta, P.base, P.halves, L.halves, shift);
+         } else {
+            continue;
+         }
          order[kept++] = P;
       }
       nr_active = kept;
@@ -242,11 +257,12 @@ agx3_resource_lower(const struct agx3_resource_value *values, size_t value_count
       }
 
       /* Take the lowest free base that needs the fewest waits. */
-      uint32_t conflicts = 0, cost = 0, best_cost = UINT32_MAX;
+      uint32_t conflicts = 0, active_cost = 0, best_cost = UINT32_MAX;
       for (unsigned c = 0; c < nr_candidates && best_cost; ++c) {
          const unsigned b = c << shift;
          conflicts += conflict_delta[c];
-         cost += cost_delta[c];
+         active_cost += cost_delta[c];
+         const uint32_t cost = active_cost + started[b + L.halves] - ended[b];
          if (conflicts || cost >= best_cost ||
              (V->fixed_base != UINT16_MAX && V->fixed_base != b))
             continue;
