@@ -10699,6 +10699,14 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
             I->src[2] = agx_mov_imm(&b, 32, I->src[2].value);
       }
 
+      /* A half shift left takes an immediate count only up to 8, as one or two
+       * shift-adds. Beyond that only the register count form is left. G18G has
+       * its count in a register since instruction selection. */
+      if (I->op == AGX_OPCODE_BFI && I->nr_dests == 1 && I->nr_srcs == 3 &&
+          I->dest[0].size == AGX_SIZE_16 && I->bfi_mask == 0 &&
+          I->src[2].type == AGX_INDEX_IMMEDIATE && I->src[2].value > 8)
+         I->src[2] = agx_mov_imm(&b, 32, I->src[2].value);
+
       /* Register-selected shifts have no general immediate value operand;
        * only `1 << count32` has an immediate-one form
        * (agx3_alu_sll_one_{reg32,m5}). AGX3C writes either result width with

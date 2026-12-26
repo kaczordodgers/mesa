@@ -1078,6 +1078,7 @@ if with_tests
          'test/test-cprog-cleanup.cpp',
          'test/test-agx3c-packed-lod.cpp',
          'test/test-agx3b-level-word.cpp',
+         'test/test-agx3-half-shift-left.cpp',
          'test/test-preamble-half-exports.cpp',
          'test/test-preamble-half-loop-operands.cpp',
          'test/test-demote-early-kill.cpp',
