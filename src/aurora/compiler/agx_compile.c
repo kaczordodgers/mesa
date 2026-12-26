@@ -41,6 +41,7 @@
 #include "agx_opcodes.h"
 #include "agx3_pack.h"
 #include "agx3_rt_core.h"
+#include "agx3_uniform_integer_instr.h"
 #include "agx3c_rt_core.h"
 #include "agx3_vary_core.h"
 #include "glsl_types.h"
@@ -6336,7 +6337,8 @@ agx_lower_m5_alu_operands(agx_context *ctx)
 }
 
 /* No AGX3 encoding subtracts a shifted half, or a half from a product: the half
- * forms of IADD and IMAD negate only the plain second source of an IADD.
+ * forms of IADD and IMAD negate only the plain second source of an IADD or, on
+ * AGX3B, a small constant addend of an IMAD.
  * Compute the shifted half or the product first and subtract in an IADD of its
  * own. Everything is modulo 2^16, so the split is exact. */
 static bool
@@ -6345,9 +6347,23 @@ agx_lower_agx3_half_subtract(agx_context *ctx)
    if (!agx_isa_is_agx3(ctx->key->dev.encoding))
       return false;
 
+   /* AGX3B subtracts a small constant from a half product in one IMSUB. G18G
+    * gets the constant negated in a register during materialization. */
+   const bool half_imsub_imm =
+      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+      agx_is_agx3d(&ctx->key->dev);
+
    bool progress = false;
    agx_foreach_instr_global_safe(ctx, I) {
       if (I->nr_dests != 1 || I->dest[0].size != AGX_SIZE_16 || I->saturate)
+         continue;
+
+      /* M5 and G18G subtract a shifted half from a uniform natively. A preamble
+       * reads its uniforms into registers later, so split there. */
+      struct agx3_uniform_integer_desc desc;
+      if (!ctx->is_preamble &&
+          agx3_uniform_integer_for_encoding(ctx->key->dev.encoding, I, false,
+                                            &desc))
          continue;
 
       agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
@@ -6361,7 +6377,8 @@ agx_lower_agx3_half_subtract(agx_context *ctx)
          I->src[1] = agx_neg(shifted);
          I->shift = 0;
          progress = true;
-      } else if (I->op == AGX_OPCODE_IMAD && !I->shift && I->src[2].neg) {
+      } else if (I->op == AGX_OPCODE_IMAD && !I->shift && I->src[2].neg &&
+                 (I->src[2].type != AGX_INDEX_IMMEDIATE || !half_imsub_imm)) {
          agx_index product = agx_temp(ctx, AGX_SIZE_16);
          agx_imad_to(&b, product, I->src[0], I->src[1], agx_zero(), 0);
          agx_iadd_to(&b, I->dest[0], product, I->src[2], 0);
