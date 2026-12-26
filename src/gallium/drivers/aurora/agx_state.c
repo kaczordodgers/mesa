@@ -7241,7 +7241,8 @@ agx_compile_inline_blend_fs(struct agx_context *ctx,
                             const struct agx_fast_link_key *key,
                             uint16_t *blend_constant_base)
 {
-   struct agx_device *dev = agx_device(ctx->base.screen);
+   struct agx_screen *screen = agx_screen(ctx->base.screen);
+   struct agx_device *dev = &screen->dev;
    const struct agx_compiled_shader *main = key->main;
    const struct agx_fs_epilog_key *ekey = &key->epilog.fs;
 
@@ -7269,11 +7270,20 @@ agx_compile_inline_blend_fs(struct agx_context *ctx,
        main->b.info.agx3_colour_link.rt_query_write_acquired)
       return NULL;
 
-   void *mem = ralloc_context(NULL);
+   void *mem = NULL;
+   struct agx_compiled_shader *fs = NULL;
+
+   /* This compile runs in the draw, so do not repeat it in every process. */
+   if (agx_disk_cache_retrieve_inline_blend(screen, main, ekey, &fs)) {
+      if (!fs)
+         return NULL;
+      goto compiled;
+   }
+
+   mem = ralloc_context(NULL);
    if (!mem)
       return NULL;
 
-   struct agx_compiled_shader *fs = NULL;
    struct blob_reader reader;
    blob_reader_init(&reader, main->inline_blend_nir,
                     main->inline_blend_nir_size);
@@ -7325,11 +7335,16 @@ agx_compile_inline_blend_fs(struct agx_context *ctx,
 
    if (!agx_compile_shader_nir(nir, &bkey, &fs->b) ||
        !fs->b.info.binary_size ||
-       !agx_inline_blend_fs_launchable(dev->chip, main, &fs->b))
+       !agx_inline_blend_fs_launchable(dev->chip, main, &fs->b)) {
+      agx_disk_cache_store_inline_blend(screen->disk_cache, main, ekey, NULL);
       goto fail;
+   }
 
-   fs->so = main->so;
    fs->stage = main->stage;
+   agx_disk_cache_store_inline_blend(screen->disk_cache, main, ekey, fs);
+
+compiled:
+   fs->so = main->so;
    fs->g17p_texture_resources = main->g17p_texture_resources;
    fs->g17p_custom_border_emulation = main->g17p_custom_border_emulation;
    fs->push_range_count = main->push_range_count;
@@ -7347,12 +7362,8 @@ agx_compile_inline_blend_fs(struct agx_context *ctx,
                                               blend_constant_base))
       goto fail;
 
-   fs->bo = agx_bo_create(dev, fs->b.info.binary_size, 0,
-                          AGX_BO_EXEC | AGX_BO_LOW_VA, "Executable");
-   if (!fs->bo)
+   if (!fs->bo && !agx_upload_compiled_shader(dev, fs))
       goto fail;
-
-   memcpy(agx_bo_map(fs->bo), fs->b.binary, fs->b.info.binary_size);
    goto out;
 
 fail:
