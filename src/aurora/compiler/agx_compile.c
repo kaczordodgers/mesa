@@ -12413,7 +12413,7 @@ agx_emit_tex(agx_builder *b, nir_tex_instr *instr)
    const bool level_word = instr->backend_flags & AGX_TEXTURE_FLAG_LEVEL_WORD;
    assert(!level_word ||
           (lod.size == AGX_SIZE_32 &&
-           b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B));
+           agx3_supports_level_word(&b->shader->key->dev)));
 
    agx_index dst = agx_def_index(&instr->def);
 
@@ -15898,10 +15898,12 @@ agx_preamble_allowed(const nir_shader *nir)
  * loops) and before preamble formation.
  */
 static void
-agx_factor_loop_mac(nir_shader *nir)
+agx_factor_loop_mac(nir_shader *nir, bool hoist_affine_scale)
 {
    bool factored = false;
    NIR_PASS(factored, nir, agx_nir_opt_factor_loop_mac);
+   if (hoist_affine_scale)
+      NIR_PASS(factored, nir, agx_nir_opt_hoist_loop_affine_scale);
    if (factored) {
       NIR_PASS(_, nir, nir_opt_algebraic);
       NIR_PASS(_, nir, nir_opt_constant_folding);
@@ -17016,7 +17018,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
          nir_opt_reassociate_loop(
             nir, nir_reassociate_scalar_math | nir_reassociate_cse_heuristic |
                     (loop_nir_opts ? nir_reassociate_loop_invariant : 0));
-         agx_factor_loop_mac(nir);
+         agx_factor_loop_mac(nir, g18_scans);
       }
       if (epilog_has_alu)
          NIR_PASS(_, nir, agx_nir_lower_fminmax, agx3b || m5);
@@ -17039,7 +17041,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     * invariant row addresses. */
    if (has_loops && runtime_loop_opts && m5_unroll_factor >= 2 &&
        !nir->info.internal)
-      agx_factor_loop_mac(nir);
+      agx_factor_loop_mac(nir, g18_scans);
 
    /* Exact-divisor partial unrolling for compile-time constant-trip counted
     * loops that full unrolling skipped due to body size, plus monotonic 32-bit
@@ -17200,10 +17202,13 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
    /* Sink large structurally isomorphic if/else suffixes after set_speculate
     * (so soft-fault loads carry ACCESS_CAN_SPECULATE for hoisting tiny
     * unmatched nested-block load prefixes) and before vectorization, address
-    * lowering, and preamble formation. */
+    * lowering, and preamble formation. Defer switch reconstruction and outlier
+    * arm rotation until after peephole_select, flatten_loads, and guard_chains
+    * so small sequential material checks flatten cleanly and independent loads
+    * still hoist/coalesce across sequential guards. */
    if (!single_block && !nir->info.internal) {
       bool tail_merged = false;
-      NIR_PASS(tail_merged, nir, agx_nir_opt_tail_merge_if);
+      NIR_PASS(tail_merged, nir, agx_nir_opt_tail_merge_if_ex, false);
       if (tail_merged) {
          spec_progress = true;
          NIR_PASS(_, nir, nir_opt_dead_cf);
@@ -17284,6 +17289,29 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
          NIR_PASS(_, nir, nir_opt_algebraic);
          NIR_PASS(_, nir, nir_opt_cse);
          NIR_PASS(_, nir, nir_opt_dce);
+      }
+   }
+
+   /* Reconstruct nested if/else switches and rotate tiny outlier arms once
+    * peephole_select, flatten_loads, and guard_chains have already flattened
+    * small sequential branches and hoisted/coalesced independent guards.
+    * Re-run suffix/DAG tail-merging only when switch normalization reshaped
+    * control flow. */
+   if (!single_block && !nir->info.internal) {
+      bool switch_norm = false;
+      NIR_PASS(switch_norm, nir, agx_nir_opt_normalize_switch_cf);
+      if (switch_norm) {
+         NIR_PASS(_, nir, agx_nir_opt_tail_merge_if_ex, false);
+         spec_progress = true;
+         NIR_PASS(_, nir, nir_opt_dead_cf);
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+         NIR_PASS(_, nir, agx_nir_opt_trivial_bcsel_and_non_uniform);
+         nir_divergence_analysis(nir);
+         has_loops = agx_nir_has_loop(nir);
+         single_block = !has_loops && agx_nir_is_single_block(nir);
       }
    }
 
@@ -17511,6 +17539,20 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
       }
    }
 
+   if (has_loops && !fast_compile && !nir->info.internal) {
+      bool unswitched_clamps = false;
+      NIR_PASS(unswitched_clamps, nir, agx_nir_opt_unswitch_affine_clamps);
+      if (unswitched_clamps) {
+         pre_fuse_dirty = true;
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_algebraic);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+      }
+   }
+
    /* Only lower int64 after optimizing address arithmetic, so that u2u64/i2i64
     * conversions remain. Lower any 64-bit multiplies left over from address
     * lowering while u2u64/i2i64 are still intact so widened 32x32->64 products
@@ -17686,7 +17728,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
    }
 
    if (has_loops) {
-      agx_factor_loop_mac(nir);
+      agx_factor_loop_mac(nir, g18_scans);
 
       bool fma_reassoc = false;
       NIR_PASS(fma_reassoc, nir, agx_nir_reassociate_loop_invariant_fma);
@@ -17954,8 +17996,8 @@ pre_preamble:
          NIR_PASS(_, nir, nir_opt_dce);
       }
 
-      if (agx3b)
-         NIR_PASS(pre_fuse_dirty, nir, agx_nir_pack_uniform_levels);
+      if (agx3b || (m5 && !g18_scans))
+         NIR_PASS(pre_fuse_dirty, nir, agx_nir_pack_uniform_levels_ex, m5);
 
       if (ts_count && state_promotion)
          *ts_count = sizes[1];
@@ -18124,6 +18166,30 @@ pre_preamble:
       if (fused) {
          late_progress = true;
          NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+   }
+   if (!fast_compile && !nir->info.internal &&
+       (agx2_late || agx3b || m5)) {
+      bool rle_opt = false;
+      NIR_PASS(rle_opt, nir, agx_nir_opt_run_length_threshold);
+      if (rle_opt) {
+         late_progress = true;
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+      bool fomm_opt = false;
+      NIR_PASS(fomm_opt, nir, agx_nir_opt_factor_offset_minmax);
+      if (fomm_opt) {
+         late_progress = true;
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+      bool shared_red = false;
+      NIR_PASS(shared_red, nir, agx_nir_opt_shared_reductions);
+      if (shared_red) {
+         late_progress = true;
+         NIR_PASS(_, nir, nir_opt_copy_prop);
          NIR_PASS(_, nir, nir_opt_dce);
       }
    }
@@ -34606,7 +34672,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
     * against 640 to 768, so insist on eliminating scratch and substantially
     * improving both overlap and issue distance.
     */
-   if (m5_main && m5_compute && retry_remat && m5_hoist &&
+   if ((m5_main || g18g_main) && m5_compute && retry_remat && m5_hoist &&
        !out->uses_ray_traversal && !agx_nir_has_loop(nir) &&
        out->nr_gprs > 128 && out->nr_gprs <= 160 &&
        out->ra_spill_ops >= 8 && !out->spill_base_B &&
@@ -36094,6 +36160,19 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
    }
 
    if (!nir->info.internal && !key->is_helper) {
+      /* Factor leading structured control-flow diamonds across multi-arm
+       * divergent switch trees before pairwise if-hoisting. */
+      bool factored_switch = false;
+      NIR_PASS(factored_switch, nir, agx_nir_opt_factor_switch);
+      if (factored_switch) {
+         NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
+         NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+      }
+
       bool hoisted_if_alu = false;
       NIR_PASS(hoisted_if_alu, nir, agx_nir_opt_hoist_if_common_alu);
       /* Addresses are lowered by now, so that whole chains match. */

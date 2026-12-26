@@ -336,7 +336,8 @@ if with_tests
 
   test('hk_memory_budget', executable('hk_memory_budget_test',
     files('tests/test-hk-memory-budget.c', 'hk_memory_budget.c'),
-    include_directories : include_directories('.')),
+    include_directories : include_directories('.'),
+    dependencies : [dep_thread]),
     suite : ['asahi'])
   test('hk_host_alias', executable('hk_host_alias_test',
     files('tests/test-hk-host-alias.c', 'hk_host_alias.c'),
@@ -4448,6 +4449,18 @@ if with_tests
       '-Wl,--wrap=hk_cmd_buffer_upload_root',
       '-Wl,--wrap=hk_cmd_buffer_upload_compute_root',
       '-Wl,-u,hk_CmdExecuteGeneratedCommandsEXT'])
+
+  hk_dgc_gpu_vdm_test = executable(
+    'hk_dgc_gpu_vdm_test',
+    [files('tests/test-hk-dgc-gpu-vdm.c'), libagx[1], libagx_shaders[0]],
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      include_directories('.', '../lib', '../libagx')],
+    dependencies : [dep_libdrm, idep_mesautil, idep_nir_headers,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      idep_vulkan_wsi_headers, idep_agx_pack],
+    link_whole : [libhk],
+    link_args : [hk_test_ld_args])
 
   hk_pass_merge_subset_remap_device_test = executable(
     'hk_pass_merge_subset_remap_device_test',

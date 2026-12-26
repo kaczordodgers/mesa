@@ -4703,13 +4703,15 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
                           : g17g_block ? base : coord_bank;
    /* A per-lane level or bias in a rotated block goes through Apple's
     * register relay (agx3_tex_pack_lod_word) into the block's +6 word; the
-    * bank-6 stager stays byte-exact for the unrotated single-sample form. */
+    * bank-6 stager stays byte-exact for the unrotated single-sample form.
+    * Without a relay register, the level is staged straight into the block,
+    * as for the binding samples. */
    const bool g17g_lod_relay =
-      g17g_block && base != 0 && agx3_g17g_register_lod(I) &&
+      g17g_block && base != 0 && lod_relay != 0 && agx3_g17g_register_lod(I) &&
       !packed_lod_reg &&
       !(g18g && agx3_g18g_rotated_binding_sample(I) &&
         !agx3_g17g_plain_2d_sample(I));
-   if (g17g_lod_relay && (lod_relay == 0 || (lod_relay & 1) || lod_relay >= 128))
+   if (g17g_lod_relay && ((lod_relay & 1) || lod_relay >= 128))
       return agx3_tex_decline(I, __LINE__);
    /* G17G marks a staged source with f27 on its last use and f25 when it is
     * read again (a later block's copies); other G17G stagers keep their
@@ -5221,6 +5223,25 @@ agx3_publication_half(const agx_instr *I, unsigned c)
    return c == 2 && agx3b_has_level_word(I) ? AGX3_TEX_G17G_LEVEL_WORD : 2 * c;
 }
 
+static bool
+agx3_sample_has_level_word(enum agx_isa_encoding enc, bool g18g,
+                           const agx_instr *I)
+{
+   if (!agx3b_has_level_word(I))
+      return false;
+   if (enc == AGX_ISA_ENCODING_AGX3B)
+      return true;
+   if (enc != AGX_ISA_ENCODING_AGX3C || g18g)
+      return false;
+   /* On AGX3C, memory_is_packed on a 2D_ARRAY with a register layer can be a
+    * PACK_SAMPLER_LOD_AGX3 GPR paired with a non-zero layer via PACK_SMPIR.
+    * Only treat a 2D_ARRAY as a finished layer-0 level word when published,
+    * staged directly from a uniform/immediate, or split with layer 0. */
+   return I->dim != AGX_DIM_2D_ARRAY || agx_texture_resource(I) != 0 ||
+          agx3_stage_direct_src_ok(I->src[1]) ||
+          (I->agx3_split_coords && agx3_tex_zero_layer(I));
+}
+
 /* The layer and per-lane LOD share the word at bank + 6. Descriptors
  * are SMP operands and do not participate in this publication.
  */
@@ -5257,8 +5278,7 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
    const bool bias_min = I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS_MIN;
    const bool gradient_min = I->lod_mode == AGX_LOD_MODE_LOD_GRAD_MIN;
    const bool min_lod = bias_min || gradient_min;
-   const bool level_word = enc == AGX_ISA_ENCODING_AGX3B &&
-      agx3b_has_level_word(I);
+   const bool level_word = agx3_sample_has_level_word(enc, g18g, I);
    /* An implicit-LOD sample with a constant bias: the same 12-bit x64
     * immediate operand as an explicit level, selected by f139 = 1 instead
     * of 2, and keeping the implicit-LOD marker.
@@ -5843,8 +5863,10 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
                                        &len)
                : agx3_tex_stage_copy_hints(
                     enc, bank_base + AGX3_TEX_G17G_LEVEL_WORD, I->src[1].value,
-                    stage_slot, wait_mask, I->src[1].cache, I->src[1].discard,
-                    bytes, &len))
+                    stage_slot, wait_mask,
+                    enc == AGX_ISA_ENCODING_AGX3C ? !I->src[1].discard
+                                                  : I->src[1].cache,
+                    I->src[1].discard, bytes, &len))
          : agx3_tex_stage_array_lod_at(
               enc, bank_base, c2.value, I->src[1].value, stage_slot,
               wait_mask,
@@ -5865,8 +5887,9 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
          : packed_lod_reg
             ? agx3_tex_stage_copy_hints(enc, bank_base + 6, I->src[1].value,
                                         stage_slot, wait_mask,
-                                        level_word ? I->src[1].cache
-                                                   : !I->src[1].discard,
+                                        enc == AGX_ISA_ENCODING_AGX3C
+                                           ? !I->src[1].discard
+                                           : I->src[1].cache,
                                         I->src[1].discard, bytes, &len)
             : agx3_tex_stage_typed_lod_at(enc, bank_base, I->src[1].value,
                                          stage_slot, wait_mask,
@@ -17624,23 +17647,31 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
     * rotated block is packed through Apple's register relay first: reserve
     * one transient word above every live RA operand and the other scratch,
     * reused by successive samples, only when some such sample left slot 1.
-    * The relay is a seven-bit COPY source and PACK_SMPIR destination. */
+    * The relay is a seven-bit COPY source and PACK_SMPIR destination. If none
+    * is left below half 128, the samples stage their level directly, which
+    * consumes it: a level that is read again still needs the relay. */
    uint16_t g17g_lod_relay = 0;
    if (enc == AGX_ISA_ENCODING_AGX3C && ctx->key->dev.emit_agx3d) {
-      bool relay_needed = false;
-      for (unsigned i = 0; i < count; ++i)
-         relay_needed |= agx3_g17g_staged_block(ordered[i], ctx->key->dev.emit_agx3d) &&
-                         !ordered[i]->memory_is_packed &&
-                         !(agx3_g18g_rotated_binding_sample(ordered[i]) &&
-                           !agx3_g17g_plain_2d_sample(ordered[i])) &&
-                         agx3_g17g_register_lod(ordered[i]) && res[i].slot > 1;
+      bool relay_needed = false, live_lod = false;
+      for (unsigned i = 0; i < count; ++i) {
+         const bool relayed =
+            agx3_g17g_staged_block(ordered[i], ctx->key->dev.emit_agx3d) &&
+            !ordered[i]->memory_is_packed &&
+            !(agx3_g18g_rotated_binding_sample(ordered[i]) &&
+              !agx3_g17g_plain_2d_sample(ordered[i])) &&
+            agx3_g17g_register_lod(ordered[i]) && res[i].slot > 1;
+         relay_needed |= relayed;
+         live_lod |= relayed && !ordered[i]->src[1].discard;
+      }
       if (relay_needed) {
          const unsigned base =
             (MAX2(observed_max_reg, ctx->max_reg) + 2) & ~1u;
-         if (base >= 128)
+         if (base < 128) {
+            g17g_lod_relay = base;
+            ctx->max_reg = MAX2(ctx->max_reg, base + 1);
+         } else if (live_lod) {
             AGX3_PACK_FAIL();
-         g17g_lod_relay = base;
-         ctx->max_reg = MAX2(ctx->max_reg, base + 1);
+         }
       }
    }
 
@@ -19036,9 +19067,8 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                          C->lod_mode == AGX_LOD_MODE_AUTO_LOD ||
                          C->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS ||
                          C->lod_mode == AGX_LOD_MODE_LOD_MIN);
-                     const bool c_level_word =
-                        enc == AGX_ISA_ENCODING_AGX3B &&
-                        agx3b_has_level_word(C);
+                     const bool c_level_word = agx3_sample_has_level_word(
+                        enc, ctx->key->dev.emit_agx3d, C);
                      const bool c_staged_scalar =
                         c_level_word ||
                         (C->lod_mode == AGX_LOD_MODE_LOD_MIN &&
@@ -20137,7 +20167,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                enc == AGX_ISA_ENCODING_AGX3C && !ctx->key->dev.emit_agx3d &&
                !vertex_explicit_lod && agx3_m5_banked_2d_grad(I);
             const bool sample_level_word =
-               enc == AGX_ISA_ENCODING_AGX3B && agx3b_has_level_word(I);
+               agx3_sample_has_level_word(enc, ctx->key->dev.emit_agx3d, I);
             const bool relocatable_coordinates =
                (enc == AGX_ISA_ENCODING_AGX3B ||
                 enc == AGX_ISA_ENCODING_AGX3C) && slot != 0 &&

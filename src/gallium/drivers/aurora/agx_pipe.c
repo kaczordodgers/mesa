@@ -1779,12 +1779,13 @@ agx_prepare_for_map(struct agx_context *ctx, struct agx_resource *rsrc,
       return;
    }
 
-   const bool allow_shadow = !(ctx->tc && rsrc->base.b.target == PIPE_BUFFER);
+   const bool allow_shadow =
+      !(ctx->tc && rsrc->base.b.target == PIPE_BUFFER) &&
+      !(rsrc->base.b.flags & PIPE_RESOURCE_FLAG_MAP_PERSISTENT);
    const bool try_discard_shadow =
       allow_shadow && (usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE);
    const bool try_copy_shadow =
       allow_shadow &&
-      !(rsrc->base.b.flags & PIPE_RESOURCE_FLAG_MAP_PERSISTENT) &&
       !(usage & TC_TRANSFER_MAP_NO_INVALIDATE) &&
       rsrc->layout.size_B <= MAX_SHADOW_BYTES &&
       rsrc->shadowed_bytes < MAX_TOTAL_SHADOW_BYTES;
@@ -2709,14 +2710,21 @@ agx_flush_resource(struct pipe_context *pctx, struct pipe_resource *pres)
    }
 
    /* flush_resource is used to prepare resources for sharing, so if this is not
-    * already a shareabe resource, make it so
+    * already a shareabe resource, make it so. Semaphore barriers can also pass
+    * buffers or mipmapped/multisampled textures; flush their writer without
+    * transitioning them to single-level shared surfaces.
     */
    struct agx_bo *old = rsrc->bo;
    if (!(old->flags & AGX_BO_SHAREABLE)) {
-      assert(rsrc->layout.levels == 1 &&
-             "Shared resources must not be mipmapped");
-      assert(rsrc->layout.sample_count_sa == 1 &&
-             "Shared resources must not be multisampled");
+      if (pres->target == PIPE_BUFFER || rsrc->layout.levels != 1 ||
+          rsrc->layout.sample_count_sa != 1) {
+         agx_flush_writer(agx_context(pctx), rsrc, "flush_resource");
+         agx_submit_pending(agx_context(pctx));
+         agx_context(pctx)->batches.barrier_seqnum =
+            agx_context(pctx)->batches.seqnum;
+         return;
+      }
+
       assert(rsrc->bo);
       assert(!(pres->bind & PIPE_BIND_SHARED));
 
@@ -3435,11 +3443,25 @@ agx_flush_render(struct agx_context *ctx, struct agx_batch *batch,
    /* Scissor and depth bias arrays are staged to dynamic arrays on the CPU. At
     * submit time, they're done growing and are uploaded to GPU memory attached
     * to the batch.
+    *
+    * A pass without draws has empty arrays. A zero-sized pool upload returns
+    * the slab cursor, which is past the end of the slab when the slab is full,
+    * and the kernel refuses a scissor base that is not mapped. Back an empty
+    * scissor array with one zeroed record and leave an empty depth bias array
+    * unset. The hardware reads neither without draws.
     */
-   uint64_t scissor = agx_pool_upload_aligned(&batch->pool, batch->scissor.data,
-                                              batch->scissor.size, 64);
-   uint64_t zbias = agx_pool_upload_aligned(
-      &batch->pool, batch->depth_bias.data, batch->depth_bias.size, 64);
+   static const uint8_t empty_scissor[AGX_SCISSOR_LENGTH];
+   uint64_t scissor =
+      batch->scissor.size
+         ? agx_pool_upload_aligned(&batch->pool, batch->scissor.data,
+                                   batch->scissor.size, 64)
+         : agx_pool_upload_aligned(&batch->pool, empty_scissor,
+                                   sizeof(empty_scissor), 64);
+   uint64_t zbias =
+      batch->depth_bias.size
+         ? agx_pool_upload_aligned(&batch->pool, batch->depth_bias.data,
+                                   batch->depth_bias.size, 64)
+         : 0;
 
    /* BO list for a given batch consists of:
     *  - BOs for the batch's pools
@@ -3944,7 +3966,8 @@ asahi_clear_buffer(struct pipe_context *pipe, struct pipe_resource *resource,
                    int clear_value_size)
 {
    assert(clear_value_size > 0);
-   agx_finish_late_resolve(agx_context(pipe));
+   struct agx_context *ctx = agx_context(pipe);
+   agx_finish_late_resolve(ctx);
    if (clear_value_size <= 16 && util_is_power_of_two_nonzero(clear_value_size)) {
       union pipe_color_union color;
       bool aligned_16 = util_is_aligned(offset, 16) && util_is_aligned(size, 16);
@@ -3957,8 +3980,10 @@ asahi_clear_buffer(struct pipe_context *pipe, struct pipe_resource *resource,
          bytes[i] = bytes[i % clear_value_size];
       }
 
-      if (aligned_16) {
-         struct agx_batch *batch = agx_get_compute_batch(agx_context(pipe));
+      /* M5 does not launch these kernels: refusing one would drop the batch,
+       * so the CPU clears the buffer there, as it copies them. */
+      if (aligned_16 && agx_precomp_launchable(ctx, LIBAGX_FILL_UINT4)) {
+         struct agx_batch *batch = agx_get_compute_batch(ctx);
          if (unlikely(!batch))
             return;
          agx_batch_init_state(batch);
@@ -3971,8 +3996,9 @@ asahi_clear_buffer(struct pipe_context *pipe, struct pipe_resource *resource,
                            count_uint4, color.ui[0], color.ui[1], color.ui[2],
                            color.ui[3]);
          return;
-      } else if (aligned_4 && clear_value_size <= 4) {
-         struct agx_batch *batch = agx_get_compute_batch(agx_context(pipe));
+      } else if (aligned_4 && clear_value_size <= 4 &&
+                 agx_precomp_launchable(ctx, LIBAGX_FILL)) {
+         struct agx_batch *batch = agx_get_compute_batch(ctx);
          if (unlikely(!batch))
             return;
          agx_batch_init_state(batch);
@@ -4154,6 +4180,7 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
 
    pctx->create_fence_fd = agx_create_fence_fd;
    pctx->fence_server_sync = agx_fence_server_sync;
+   pctx->fence_server_signal = agx_fence_server_signal;
 
    pctx->get_device_reset_status = asahi_get_device_reset_status;
    pctx->set_device_reset_callback = asahi_set_device_reset_callback;
@@ -4464,6 +4491,7 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
    caps->polygon_stipple = true;
    caps->anisotropic_filter = true;
    caps->native_fence_fd = true;
+   caps->fence_signal = true;
    caps->texture_barrier = true;
 
    /* Timer resolution is the length of a single tick in nanos */
@@ -5003,17 +5031,6 @@ agx_screen_create(int fd, struct renderonly *ro,
       return NULL;
    }
 
-   /* GL on a chip whose row says so runs through zink over Borealis, which
-    * the loader picks for it from the same row; this driver's paths have
-    * not run there (agx_chip_gl_through_zink()). */
-   if (agx_chip_gl_through_zink(agx_screen->dev.chip)) {
-      fprintf(stderr, "Apple %s: GL runs through zink\n",
-              agx_chip_name(agx_screen->dev.chip));
-      agx_close_device(&agx_screen->dev);
-      ralloc_free(agx_screen);
-      return NULL;
-   }
-
    /* Forward no16 flag from driconf. This must happen after opening the device,
     * since agx_open_device sets debug.
     * LEGACY-ASAHI(2027-02-28): accept asahi_* driconf names alongside aurora_*.
@@ -5073,6 +5090,7 @@ agx_screen_create(int fd, struct renderonly *ro,
    screen->fence_reference = agx_fence_reference;
    screen->fence_finish = agx_fence_finish;
    screen->fence_get_fd = agx_fence_get_fd;
+   screen->semaphore_create = agx_semaphore_create;
    screen->get_disk_shader_cache = agx_get_disk_shader_cache;
    screen->set_max_shader_compiler_threads =
       agx_set_max_shader_compiler_threads;
