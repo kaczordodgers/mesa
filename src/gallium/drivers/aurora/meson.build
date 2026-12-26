@@ -752,6 +752,26 @@ if with_tests and with_tools.contains('drm-shim')
       suite : ['asahi'],
     )
   endforeach
+  # Other generations run only its check of 3D image stores.
+  foreach chip : ['g13g', 'g14g', 'g15s', 'g16g', 'g17p', 'g18g']
+    test(
+      'asahi-' + chip + '-3d-image-store',
+      prog_python,
+      args : [
+        files('tests/run-shim.py'), libasahi_noop_drm_shim,
+        asahi_m5_multi_die_test,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'MESA_SHADER_CACHE_DISABLE=true',
+      ] + (chip == 'g18g' ? [
+        'ASAHI_GL_NOOP_SHIM=1',
+        'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1',
+        'ASAHI_SHIM_G18_COMPUTE_RESOURCES=1',
+      ] : []),
+      suite : ['asahi'],
+    )
+  endforeach
 
   asahi_m5_compression_test = executable(
     'asahi-m5-compression',

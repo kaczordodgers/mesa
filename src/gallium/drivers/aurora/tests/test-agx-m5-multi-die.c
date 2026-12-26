@@ -12,6 +12,8 @@
  * - A layered image store into any mip level bounds every layer of the view.
  *   Parts without a layer operand describe it as 3D, whose depth is that of
  *   level zero, so the described depth has to grow with the level.
+ *   A store to a 3D texture needs that on every generation, so other chips run
+ *   only this check, for 3D textures.
  * - Buffer clears and query buffer results take the CPU path, as M5 refuses
  *   the kernels other chips use for them. */
 #include <fcntl.h>
@@ -290,13 +292,16 @@ check_store(struct pipe_screen *screen, struct pipe_context *pctx,
    };
    pctx->bind_compute_state(pctx, cso);
    pctx->launch_grid(pctx, &grid);
-   CHECK(check_launch_tails(ctx) >= 1);
+   if (agx_chip_g17_m5(dev->chip))
+      CHECK(check_launch_tails(ctx) >= 1);
 
    /* The only image's records are the last of the table: texture, PBE, ... */
    struct agx_batch *batch = ctx->batch;
+   CHECK(batch && !batch->native_rejected);
    const struct agx_uncompiled_shader *so = cso;
-   const unsigned size =
-      agx_gallium_pbe_descriptor_size(agx_chip_descriptor_generation(dev->chip));
+   const enum agx_descriptor_generation generation =
+      agx_chip_descriptor_generation(dev->chip);
+   const unsigned size = agx_gallium_pbe_descriptor_size(generation);
    const unsigned count = batch->texture_count[MESA_SHADER_COMPUTE];
    const unsigned records = so->info.image_records;
    CHECK(records >= 2 && count >= records);
@@ -310,7 +315,9 @@ check_store(struct pipe_screen *screen, struct pipe_context *pctx,
    uint64_t words[2];
    memcpy(words, pbe, sizeof(words));
    const unsigned got_dimension = words[0] & 0xf;
-   const unsigned got_layers = ((words[1] >> 44) & 0xffff) + 1;
+   const unsigned layers_mask =
+      agx_gallium_descriptor_generation_is_agx3(generation) ? 0xffff : 0x3fff;
+   const unsigned got_layers = ((words[1] >> 44) & layers_mask) + 1;
    if (got_dimension != dimension || got_layers != described) {
       fprintf(stderr,
               "target %u, %u layers, level %u: dimension %u of %u layers, "
@@ -325,6 +332,20 @@ check_store(struct pipe_screen *screen, struct pipe_context *pctx,
    pctx->bind_compute_state(pctx, NULL);
    pctx->delete_compute_state(pctx, cso);
    pipe_resource_reference(&tex, NULL);
+}
+
+/* The slices of the level, whatever the part does for arrays */
+static void
+check_3d_stores(struct pipe_screen *screen, struct pipe_context *pctx)
+{
+   static const unsigned depths[] = {21, 2048};
+
+   for (unsigned i = 0; i < ARRAY_SIZE(depths); ++i) {
+      for (unsigned level = 0; level < 4; ++level) {
+         check_store(screen, pctx, PIPE_TEXTURE_3D, depths[i], level,
+                     PBE_DIMENSION_3D, u_minify(depths[i], level) << level);
+      }
+   }
 }
 
 static void
@@ -342,10 +363,6 @@ check_layered_stores(struct pipe_screen *screen, struct pipe_context *pctx)
                   6 << scale);
       check_store(screen, pctx, PIPE_TEXTURE_CUBE, 6, level, dimension,
                   6 << scale);
-
-      /* The slices of the level, whatever the part does for arrays */
-      check_store(screen, pctx, PIPE_TEXTURE_3D, 21, level, PBE_DIMENSION_3D,
-                  u_minify(21, level) << level);
    }
 }
 
@@ -366,7 +383,20 @@ main(void)
 
    struct agx_device *dev = agx_device(screen);
    const char *profile = getenv("ASAHI_SHIM_CHIP");
-   CHECK(profile && agx_chip_g17_m5(dev->chip));
+   CHECK(profile);
+
+   if (!agx_chip_g17_m5(dev->chip)) {
+      struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
+      CHECK(pctx);
+      check_3d_stores(screen, pctx);
+      pctx->destroy(pctx);
+      screen->destroy(screen);
+      close(fd);
+
+      printf("PASS %s 3D image stores\n", profile);
+      return 0;
+   }
+
    const bool multi_die = !strncmp(profile, "g17d", 4);
    CHECK((dev->params.num_dies > 1) == multi_die);
    CHECK(!!(agx_chip_info(dev->chip)->quirks & AGX_QUIRK_MULTI_DIE) ==
@@ -381,6 +411,7 @@ main(void)
    check_compute(screen, pctx);
    check_buffer_writes(screen, pctx);
    check_layered_stores(screen, pctx);
+   check_3d_stores(screen, pctx);
 
    pctx->destroy(pctx);
    screen->destroy(screen);
