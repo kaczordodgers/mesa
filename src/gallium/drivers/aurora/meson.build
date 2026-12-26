@@ -2009,6 +2009,33 @@ if with_tests and with_tools.contains('drm-shim')
     )
   endforeach
 
+  asahi_lowered_shader_disk_cache_test = executable(
+    'asahi-lowered-shader-disk-cache',
+    files('tests/test-agx-lowered-shader-disk-cache.c'),
+    include_directories : [
+      inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm,
+    ],
+    dependencies : [
+      idep_nir, idep_mesautil, idep_agx_pack, dep_libdrm, idep_libagx,
+      idep_libagx_shaders_h, idep_xmlconfig,
+    ],
+    link_with : [
+      libasahi, libasahiwinsys, libasahi_compiler, libasahi_lib,
+      libasahi_layout, libasahi_decode, libgallium, libgalliumvl_stub,
+    ],
+    build_by_default : false,
+  )
+  foreach chip : ['g13g', 'g15s', 'g16g', 'g17p', 'g17s-kernel']
+    test(
+      'asahi-' + chip + '-lowered-shader-disk-cache',
+      prog_python,
+      args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_lowered_shader_disk_cache_test],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'ASAHI_SHIM_M5_EXPECT_VALID=1'],
+      suite : ['asahi'],
+    )
+  endforeach
+
   asahi_tess_primitive_id_test = executable(
     'asahi-tess-primitive-id',
     files('tests/test-agx-tess-primitive-id.c'),
