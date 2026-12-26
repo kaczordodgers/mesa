@@ -422,6 +422,114 @@ agx_disk_cache_retrieve(struct agx_screen *screen,
 #endif
 }
 
+#ifdef ENABLE_SHADER_CACHE
+/* An inline blend program is compiled from what agx_keep_inline_blend_nir()
+ * kept of its fragment main and from the epilog key, and is admitted against
+ * the main's info, so these are its key. The main's push ranges are not in it:
+ * the caller takes them from the main. */
+static bool
+inline_blend_cache_key(struct disk_cache *cache,
+                       const struct agx_compiled_shader *main,
+                       const struct agx_fs_epilog_key *epilog,
+                       cache_key cache_key)
+{
+   /* The pointer is never set in Gallium and must not be hashed. */
+   struct agx_shader_key key;
+   memcpy(&key, &main->inline_blend_key, sizeof(key));
+   key.g17p_rodata_hint = NULL;
+
+   struct blob blob;
+   blob_init(&blob);
+   blob_write_string(&blob, "inline blend");
+   blob_write_bytes(&blob, &main->b.info, sizeof(main->b.info));
+   blob_write_bytes(&blob, &key, sizeof(key));
+   blob_write_bytes(&blob, epilog, sizeof(*epilog));
+   blob_write_bytes(&blob, main->inline_blend_nir,
+                    main->inline_blend_nir_size);
+
+   const bool ok = !blob.out_of_memory;
+   if (ok)
+      disk_cache_compute_key(cache, blob.data, blob.size, cache_key);
+   blob_finish(&blob);
+   return ok;
+}
+#endif
+
+/**
+ * Store the outcome of agx_compile_inline_blend_fs(). fs is NULL for a main
+ * that keeps its split epilog, which takes the same compile to find out.
+ */
+void
+agx_disk_cache_store_inline_blend(struct disk_cache *cache,
+                                  const struct agx_compiled_shader *main,
+                                  const struct agx_fs_epilog_key *epilog,
+                                  const struct agx_compiled_shader *fs)
+{
+#ifdef ENABLE_SHADER_CACHE
+   cache_key cache_key;
+   if (!cache || (fs && !can_serialize_shader(fs, false)) ||
+       !inline_blend_cache_key(cache, main, epilog, cache_key))
+      return;
+
+   struct blob blob;
+   blob_init(&blob);
+   blob_write_uint8(&blob, fs != NULL);
+   if (fs)
+      write_shader(&blob, fs, false);
+
+   if (!blob.out_of_memory)
+      disk_cache_put(cache, cache_key, blob.data, blob.size, NULL);
+   blob_finish(&blob);
+#endif
+}
+
+/**
+ * Search for the outcome of agx_compile_inline_blend_fs(). Returns whether it
+ * is known; *fs is NULL if the main keeps its split epilog.
+ */
+bool
+agx_disk_cache_retrieve_inline_blend(struct agx_screen *screen,
+                                     const struct agx_compiled_shader *main,
+                                     const struct agx_fs_epilog_key *epilog,
+                                     struct agx_compiled_shader **fs)
+{
+   *fs = NULL;
+
+#ifdef ENABLE_SHADER_CACHE
+   struct disk_cache *cache = screen->disk_cache;
+   cache_key cache_key;
+   if (!cache || !main->so ||
+       !inline_blend_cache_key(cache, main, epilog, cache_key))
+      return false;
+
+   size_t size;
+   void *buffer = disk_cache_get(cache, cache_key, &size);
+   if (!buffer)
+      return false;
+
+   struct blob_reader blob;
+   blob_reader_init(&blob, buffer, size);
+
+   const uint8_t has_fs = blob_read_uint8(&blob);
+   bool found = !blob.overrun && has_fs <= 1;
+   if (found && has_fs) {
+      *fs = read_shader(screen, &blob, main->so, false);
+      found = *fs && blob.current == blob.end &&
+              (*fs)->stage == MESA_SHADER_FRAGMENT &&
+              (*fs)->b.info.binary_size && !(*fs)->upload_failed;
+      if (!found) {
+         destroy_cached_shader(&screen->dev, *fs);
+         *fs = NULL;
+      }
+   }
+
+   free(buffer);
+   return found;
+#else
+   return false;
+#endif
+}
+
 /**
  * Initialise the on-disk shader cache.
  */
