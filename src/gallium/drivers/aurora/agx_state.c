@@ -2730,8 +2730,8 @@ agx_batch_upload_pbe_internal(struct agx_batch *batch,
              * all of them for an array, the minified depth for a 3D texture.
              * Scale them so that, at this level, they bound the whole view.
              */
-            if (agx_chip_g17_m5(dev->chip) && !block_access &&
-                cfg.dimension == AGX_TEXTURE_DIMENSION_3D)
+            if ((agx_chip_g17_m5(dev->chip) || target == PIPE_TEXTURE_3D) &&
+                !block_access && cfg.dimension == AGX_TEXTURE_DIMENSION_3D)
                cfg.layers = MIN2((uint64_t)layers << level, 1u << 16);
          }
 
