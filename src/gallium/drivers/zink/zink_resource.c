@@ -205,15 +205,18 @@ debug_describe_zink_resource_object(char *buf, const struct zink_resource_object
 void
 zink_destroy_resource_surface_cache(struct zink_screen *screen, struct set *ht, bool is_buffer)
 {
+   /* a view that could not be created leaves a deleted entry behind, which
+    * set_foreach_remove() can't handle
+    */
    if (is_buffer) {
-      set_foreach_remove(ht, he) {
+      set_foreach(ht, he) {
          struct zink_buffer_view *bv = (void*)he->key;
          VKSCR(DestroyBufferView)(screen->dev, bv->buffer_view, NULL);
          FREE(bv);
       }
       _mesa_set_fini(ht, NULL);
    } else {
-      set_foreach_remove(ht, he) {
+      set_foreach(ht, he) {
          struct zink_surface *surf = (void*)he->key;
          VKSCR(DestroyImageView)(screen->dev, surf->image_view, NULL);
          FREE(surf);

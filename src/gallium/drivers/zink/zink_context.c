@@ -817,7 +817,8 @@ update_descriptor_state_sampler(struct zink_context *ctx, mesa_shader_stage shad
             ctx->di.db.tbos[shader][slot].format = zink_get_format(screen, ctx->sampler_views[shader][slot]->format);
          } else {
             struct zink_buffer_view *bv = get_bufferview_for_binding(ctx, shader, type, slot);
-            ctx->di.t.tbos[shader][slot] = bv->buffer_view;
+            /* creating the view can fail: bind a null descriptor then */
+            ctx->di.t.tbos[shader][slot] = bv ? bv->buffer_view : VK_NULL_HANDLE;
          }
       } else {
          enum pipe_format format;
@@ -870,7 +871,7 @@ update_descriptor_state_image(struct zink_context *ctx, mesa_shader_stage shader
             ctx->di.db.texel_images[shader][slot].format = zink_get_format(screen, ctx->image_views[shader][slot].base.format);
          } else {
             struct zink_buffer_view *bv = get_bufferview_for_binding(ctx, shader, type, slot);
-            ctx->di.t.texel_images[shader][slot] = bv->buffer_view;
+            ctx->di.t.texel_images[shader][slot] = bv ? bv->buffer_view : VK_NULL_HANDLE;
          }
       } else {
          enum pipe_format format;
@@ -2364,7 +2365,7 @@ zink_set_shader_images(struct pipe_context *pctx,
                   /* bufferview rebind: get updated bufferview and unref old one */
                   struct zink_buffer_view *bv = create_image_bufferview(ctx, b);
                   /* identical rebind was already checked above */
-                  assert(bv && bv != a->buffer_view);
+                  assert(!bv || bv != a->buffer_view);
                   /* ref already added by create */
                   a->buffer_view = bv;
                }
@@ -2901,7 +2902,7 @@ bindless_texture_write(struct zink_context *ctx, struct zink_bindless_descriptor
          ctx->di.bindless[0].db.buffer_infos[handle].format = zink_get_format(zink_screen(ctx->base.screen), ds->db.format);
       } else {
          struct zink_buffer_view *bv = get_buffer_view(ctx, res, ds->db.format, ds->db.offset, ds->db.size);
-         ctx->di.bindless[0].t.buffer_infos[handle] = bv->buffer_view;
+         ctx->di.bindless[0].t.buffer_infos[handle] = bv ? bv->buffer_view : VK_NULL_HANDLE;
       }
       zink_screen(ctx->base.screen)->buffer_barrier(ctx, res, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
       zink_batch_resource_usage_set(ctx->bs, res, false, true);
@@ -3051,7 +3052,7 @@ bindless_image_write(struct zink_context *ctx, struct zink_bindless_descriptor *
          ctx->di.bindless[1].db.buffer_infos[handle].format = zink_get_format(zink_screen(ctx->base.screen), ds->db.format);
       } else {
          struct zink_buffer_view *bv = get_buffer_view(ctx, res, ds->db.format, ds->db.offset, ds->db.size);
-         ctx->di.bindless[1].t.buffer_infos[handle] = bv->buffer_view;
+         ctx->di.bindless[1].t.buffer_infos[handle] = bv ? bv->buffer_view : VK_NULL_HANDLE;
       }
       if (paccess & PIPE_IMAGE_ACCESS_WRITE)
          util_range_add(&res->base.b, &res->valid_buffer_range, ds->db.offset, ds->db.offset + ds->db.size);
