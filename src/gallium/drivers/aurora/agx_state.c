@@ -19148,8 +19148,10 @@ agx_draw_without_restart(struct agx_batch *batch,
 
    /* Out of memory, there is no heap or descriptor to draw from. The batch is
     * dropped. */
-   if (unlikely(agx_batch_alloc_failed(batch)))
+   if (unlikely(agx_batch_alloc_failed(batch))) {
+      pipe_resource_reference(&indirect_synthesized.buffer, NULL);
       return;
+   }
 
    /* Unroll the index buffer for each draw */
    libagx_unroll_restart_struct(batch, agx_1d(1024 * indirect->draw_count),
