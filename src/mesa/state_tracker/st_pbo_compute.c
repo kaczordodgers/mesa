@@ -1016,9 +1016,12 @@ download_texture_compute(struct st_context *st,
    struct cso_context *cso = st->cso_context;
 
    struct pipe_resource *releasebuf = NULL;
-   pipe_upload_constant_buffer0(st->pipe, MESA_SHADER_COMPUTE, &cb, &releasebuf);
+   const bool has_constants =
+      pipe_upload_constant_buffer0(st->pipe, MESA_SHADER_COMPUTE, &cb, &releasebuf);
 
    cso_save_compute_state(cso, CSO_BIT_COMPUTE_SHADER | CSO_BIT_COMPUTE_SAMPLERS);
+   if (!has_constants)
+      goto fail;
    cso_set_compute_shader_handle(cso, cs);
 
    /* Set up the sampler_view */

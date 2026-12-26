@@ -738,7 +738,11 @@ pipe_set_constant_buffer(struct pipe_context *pipe,
    }
 }
 
-static inline void
+/**
+ * Returns false when there is no memory for the constants. Constant buffer 0
+ * is unbound then, and the caller must not draw or dispatch with it.
+ */
+static inline bool
 pipe_upload_constant_buffer0(struct pipe_context *pipe, mesa_shader_stage stage,
                              struct pipe_constant_buffer *cb,
                              struct pipe_resource **releasebuf)
@@ -746,11 +750,16 @@ pipe_upload_constant_buffer0(struct pipe_context *pipe, mesa_shader_stage stage,
    struct pipe_constant_buffer cbuf = *cb;
    cbuf.buffer = NULL;
    const unsigned alignment = MAX2(pipe->screen->caps.constant_buffer_offset_alignment, 64);
-   void *ptr;
+   void *ptr = NULL;
 
    if (pipe->screen->caps.prefer_real_buffer_in_constbuf0) {
       u_upload_alloc(pipe->const_uploader, 0, cbuf.buffer_size,
          alignment, &cbuf.buffer_offset, &cbuf.buffer, releasebuf, (void**)&ptr);
+      if (unlikely(!ptr)) {
+         pipe->set_constant_buffer(pipe, stage, 0, NULL);
+         return false;
+      }
+
       memcpy(ptr, cbuf.user_buffer, cbuf.buffer_size);
       cbuf.user_buffer = NULL;
 
@@ -759,6 +768,8 @@ pipe_upload_constant_buffer0(struct pipe_context *pipe, mesa_shader_stage stage,
    } else {
       pipe->set_constant_buffer(pipe, stage, 0, cb);
    }
+
+   return true;
 }
 
 /**
