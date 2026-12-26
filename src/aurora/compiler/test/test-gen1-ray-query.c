@@ -3552,6 +3552,130 @@ gen1_scs_single_exit_reuse_and_vis_confirm(void)
    printf("Gen1_SCS_SINGLE_EXIT_REUSE_AND_VIS_CONFIRM_PASS\n");
 }
 
+/* A branch on x != 0 may fold a zero test of a value that is zero exactly when
+ * x is. The low bits of x can be zero although x is not, so a zero test of a
+ * narrowed x has to stay, while nonzero low bits do prove x != 0. */
+static void
+nonzero_guard_folding_through_casts(void)
+{
+   const struct agx_gen1_ray_query_layout layout = {
+      .payload_uniform = 118, .bvh_uniform = 96, .status_uniform = 128,
+      .context_uniform = 160, .as_table_uniform = 164,
+      .candidates = true,
+      .launch_header = 0x210000,
+   };
+
+   /* The outer and the inner test each look at x (bits wide) after up to two
+    * casts; a cast to 0 bits is no cast. */
+   static const struct {
+      unsigned bits, outer[2], inner[2];
+      bool folds;
+   } cases[] = {
+      /* Narrowed inside: the low bits can be zero. */
+      {32, {0}, {16}, false},
+      {64, {0}, {32}, false},
+      {64, {0}, {16}, false},
+      {64, {0}, {32, 16}, false},
+      {32, {0}, {16, 32}, false},
+      {64, {32}, {16}, false},
+      /* Widened on either side: zero exactly when x is. */
+      {16, {0}, {32}, true},
+      {32, {0}, {64}, true},
+      {16, {32}, {0}, true},
+      {32, {64}, {0}, true},
+      /* Narrowed outside: nonzero low bits prove the wider values. */
+      {32, {16}, {0}, true},
+      {64, {32}, {0}, true},
+      {32, {16}, {16}, true},
+      {64, {32, 16}, {32}, true},
+      {64, {32, 16}, {0}, true},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      for (unsigned variant = 0; variant < 8; ++variant) {
+         const bool is_signed = variant & 1;
+         const bool outer_eq = variant & 2, inner_eq = variant & 4;
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "Gen1 guards of casts");
+         b.shader->info.workgroup_size[0] = 32;
+         b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+         b.shader->info.ray_queries = 1;
+
+         nir_variable *query =
+            nir_local_variable_create(b.impl, glsl_uint64_t_type(), "query");
+         query->data.ray_query = true;
+         nir_def *rq = &nir_build_deref_var(&b, query)->def;
+         nir_rq_initialize(&b, rq, nir_imm_int64(&b, 0x10002000000ull),
+                           nir_imm_int(&b, SpvRayFlagsOpaqueKHRMask),
+                           nir_imm_int(&b, 255), nir_imm_vec3(&b, 0, 0, -1),
+                           nir_imm_float(&b, 0), nir_imm_vec3(&b, 0, 0, 1),
+                           nir_imm_float(&b, 100));
+         nir_push_loop(&b);
+         nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+         nir_pop_loop(&b, NULL);
+
+         nir_def *x = nir_load_global(&b, 1, cases[i].bits,
+                                      nir_imm_int64(&b, 0x10003000000ull),
+                                      .align_mul = 8);
+         nir_def *outer = x, *inner = x;
+         for (unsigned c = 0; c < 2; ++c) {
+            if (cases[i].outer[c])
+               outer = is_signed ? nir_i2iN(&b, outer, cases[i].outer[c])
+                                 : nir_u2uN(&b, outer, cases[i].outer[c]);
+            if (cases[i].inner[c])
+               inner = is_signed ? nir_i2iN(&b, inner, cases[i].inner[c])
+                                 : nir_u2uN(&b, inner, cases[i].inner[c]);
+         }
+
+         nir_def *addr = nir_imm_int64(&b, 0x10003080000ull);
+         if (outer_eq) {
+            nir_push_if(&b, nir_ieq_imm(&b, outer, 0));
+            nir_push_else(&b, NULL);
+         } else {
+            nir_push_if(&b, nir_ine_imm(&b, outer, 0));
+         }
+         nir_push_if(&b, inner_eq ? nir_ieq_imm(&b, inner, 0)
+                                  : nir_ine_imm(&b, inner, 0));
+         nir_store_global(&b, nir_imm_int(&b, inner_eq ? 1 : 2), addr,
+                          .align_mul = 4);
+         nir_push_else(&b, NULL);
+         nir_store_global(&b, nir_imm_int(&b, inner_eq ? 2 : 1), addr,
+                          .align_mul = 4);
+         nir_pop_if(&b, NULL);
+         nir_pop_if(&b, NULL);
+
+         CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
+         nir_validate_shader(b.shader, "guards of casts");
+
+         /* Value 1 is stored for a zero inner value, 2 for a nonzero one. */
+         unsigned zero_stores = 0, nonzero_stores = 0;
+         nir_foreach_block(block, b.impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic != nir_intrinsic_store_global ||
+                   !nir_src_is_const(intr->src[1]) ||
+                   nir_src_as_uint(intr->src[1]) != 0x10003080000ull)
+                  continue;
+               if (nir_src_as_uint(intr->src[0]) == 1)
+                  zero_stores++;
+               else
+                  nonzero_stores++;
+            }
+         }
+         if (nonzero_stores != 1 || zero_stores != !cases[i].folds)
+            fprintf(stderr, "case %u variant %u: zero %u nonzero %u\n", i,
+                    variant, zero_stores, nonzero_stores);
+         CHECK(nonzero_stores == 1);
+         CHECK(zero_stores == (cases[i].folds ? 0 : 1));
+         ralloc_free(b.shader);
+      }
+   }
+
+   printf("Gen1_NONZERO_GUARD_FOLDING_THROUGH_CASTS_PASS\n");
+}
+
 int main(void) {
  setbuf(stdout, NULL);
  glsl_type_singleton_init_or_ref();
@@ -3589,6 +3713,7 @@ int main(void) {
  refills_without_candidates();
  scs_backed_state_and_load_reuse();
  gen1_scs_single_exit_reuse_and_vis_confirm();
+ nonzero_guard_folding_through_casts();
  glsl_type_singleton_decref();
  return 0;
 }

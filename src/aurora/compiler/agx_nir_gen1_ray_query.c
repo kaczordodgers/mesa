@@ -2818,28 +2818,39 @@ gen1_rq_scs_sweep(nir_builder *b,
    }
 }
 
+/* The source of a scalar integer cast, or NULL if @d is none. */
+static nir_def *
+gen1_rq_cast_source(nir_def *d)
+{
+   if (nir_def_instr(d)->type != nir_instr_type_alu)
+      return NULL;
+   nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(d));
+   switch (alu->op) {
+   case nir_op_u2u16:
+   case nir_op_u2u32:
+   case nir_op_u2u64:
+   case nir_op_i2i16:
+   case nir_op_i2i32:
+   case nir_op_i2i64:
+      break;
+   default:
+      return NULL;
+   }
+   if (alu->def.num_components != 1 ||
+       alu->src[0].src.ssa->num_components != 1 ||
+       alu->src[0].swizzle[0] != 0)
+      return NULL;
+   return alu->src[0].src.ssa;
+}
+
+/* Strip the casts that are zero exactly when their source is. A narrowing cast
+ * is not one of them: it is also zero when only the high bits are set. */
 static nir_def *
 gen1_rq_strip_zero_preserving_cast(nir_def *d)
 {
-   while (nir_def_instr(d)->type == nir_instr_type_alu) {
-      nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(d));
-      if (alu->def.num_components != 1 ||
-          alu->src[0].src.ssa->num_components != 1 ||
-          alu->src[0].swizzle[0] != 0)
-         break;
-      switch (alu->op) {
-      case nir_op_u2u16:
-      case nir_op_u2u32:
-      case nir_op_u2u64:
-      case nir_op_i2i16:
-      case nir_op_i2i32:
-      case nir_op_i2i64:
-         d = alu->src[0].src.ssa;
-         continue;
-      default:
-         return d;
-      }
-   }
+   nir_def *src;
+   while ((src = gen1_rq_cast_source(d)) && src->bit_size <= d->bit_size)
+      d = src;
    return d;
 }
 
@@ -2954,6 +2965,15 @@ gen1_rq_def_in_list(const struct util_dynarray *arr, const nir_def *d)
    return false;
 }
 
+/* Record that @d is nonzero. Then so is every value that it is cast from, also
+ * by a narrowing cast. */
+static void
+gen1_rq_add_nonzero(struct util_dynarray *nonzero, nir_def *d)
+{
+   for (; d && !gen1_rq_def_in_list(nonzero, d); d = gen1_rq_cast_source(d))
+      util_dynarray_append(nonzero, d);
+}
+
 /* Fold redundant inner `if (x != 0)` / `if (x == 0)` guards (such as the
  * miss-safety guards around committed_in_scs loads) when an enclosing branch
  * or early-exit already proved `x != 0`. */
@@ -2980,21 +3000,20 @@ gen1_rq_fold_nonzero_cf_list(nir_builder *b, struct exec_list *cf_list,
             progress |= gen1_rq_fold_nonzero_cf_list(b, &nif->else_list, nonzero);
          } else {
             const size_t before_then = nonzero->size;
-            if (parsed && then_nz && !gen1_rq_def_in_list(nonzero, x))
-               util_dynarray_append(nonzero, x);
+            if (parsed && then_nz)
+               gen1_rq_add_nonzero(nonzero, x);
             progress |= gen1_rq_fold_nonzero_cf_list(b, &nif->then_list, nonzero);
             nonzero->size = before_then;
 
-            if (parsed && else_nz && !gen1_rq_def_in_list(nonzero, x))
-               util_dynarray_append(nonzero, x);
+            if (parsed && else_nz)
+               gen1_rq_add_nonzero(nonzero, x);
             progress |= gen1_rq_fold_nonzero_cf_list(b, &nif->else_list, nonzero);
             nonzero->size = before_then;
 
-            if (parsed && !gen1_rq_def_in_list(nonzero, x)) {
-               if ((then_nz && nir_block_ends_in_jump(nir_if_last_else_block(nif))) ||
-                   (else_nz && nir_block_ends_in_jump(nir_if_last_then_block(nif))))
-                  util_dynarray_append(nonzero, x);
-            }
+            if (parsed &&
+                ((then_nz && nir_block_ends_in_jump(nir_if_last_else_block(nif))) ||
+                 (else_nz && nir_block_ends_in_jump(nir_if_last_then_block(nif)))))
+               gen1_rq_add_nonzero(nonzero, x);
          }
       } else if (node->type == nir_cf_node_loop) {
          nir_loop *loop = nir_cf_node_as_loop(node);
