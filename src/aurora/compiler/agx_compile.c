@@ -6335,6 +6335,43 @@ agx_lower_m5_alu_operands(agx_context *ctx)
    util_dynarray_fini(&comparands);
 }
 
+/* No AGX3 encoding subtracts a shifted half, or a half from a product: the half
+ * forms of IADD and IMAD negate only the plain second source of an IADD.
+ * Compute the shifted half or the product first and subtract in an IADD of its
+ * own. Everything is modulo 2^16, so the split is exact. */
+static bool
+agx_lower_agx3_half_subtract(agx_context *ctx)
+{
+   if (!agx_isa_is_agx3(ctx->key->dev.encoding))
+      return false;
+
+   bool progress = false;
+   agx_foreach_instr_global_safe(ctx, I) {
+      if (I->nr_dests != 1 || I->dest[0].size != AGX_SIZE_16 || I->saturate)
+         continue;
+
+      agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+
+      if (I->op == AGX_OPCODE_IADD && I->shift && I->src[1].neg) {
+         agx_index source = I->src[1];
+         source.neg = false;
+         agx_index shifted = agx_temp(ctx, AGX_SIZE_16);
+         agx_bfi_to(&b, shifted, agx_zero(), source, agx_immediate(I->shift),
+                    0);
+         I->src[1] = agx_neg(shifted);
+         I->shift = 0;
+         progress = true;
+      } else if (I->op == AGX_OPCODE_IMAD && !I->shift && I->src[2].neg) {
+         agx_index product = agx_temp(ctx, AGX_SIZE_16);
+         agx_imad_to(&b, product, I->src[0], I->src[1], agx_zero(), 0);
+         agx_iadd_to(&b, I->dest[0], product, I->src[2], 0);
+         agx_remove_instruction(I);
+         progress = true;
+      }
+   }
+   return progress;
+}
+
 /* AGX3C has no shifted-subtract 32-bit IADD form (`iadd d32, s0, s1.neg, shift`).
  * Run after agx_lower_agx3_widening_int() so 16-bit negated sources widened to
  * 32-bit with a nonzero shift are legalized alongside originally 32-bit ones. */
@@ -24360,6 +24397,7 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
    /* Before materialization, which lowers the SIGNEXT this introduces. */
    AGX_PASS(ctx, agx_lower_agx3_widening_int);
    agx_lower_m5_shifted_neg_iadd(ctx);
+   AGX_PASS(ctx, agx_lower_agx3_half_subtract);
 
    if (key->dev.encoding != AGX_ISA_ENCODING_AGX2)
       agx_materialize_agx3_alu_constants(ctx);
