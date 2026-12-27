@@ -14284,6 +14284,23 @@ hk_sync_strip_dead_clear_vdms(
       }
       sync_remap_vdm_ord_pair_strip(&q->recent_vdm_att_evicted, NULL, base_vdm,
                                     vdm_map, old_vdm);
+      const uint32_t cdm_ring_count = q->recent_cdm_count;
+      const uint32_t cdm_ring_start =
+         (q->recent_cdm_next + HK_SYNC_RECENT_CDM - cdm_ring_count) %
+         HK_SYNC_RECENT_CDM;
+      for (uint32_t k = 0; k < cdm_ring_count; ++k) {
+         const uint32_t slot = (cdm_ring_start + k) % HK_SYNC_RECENT_CDM;
+         struct hk_sync_cdm_rec *e = &q->recent_cdm[slot];
+         if (e->vdm_wait > base_vdm) {
+            uint64_t mapped_vdm = e->vdm_wait;
+            sync_remap_vdm_ord_pair_strip(&mapped_vdm, NULL, base_vdm, vdm_map,
+                                          old_vdm);
+            if (mapped_vdm != e->vdm_wait) {
+               undo_save_cdm(q, slot);
+               e->vdm_wait = mapped_vdm;
+            }
+         }
+      }
 
       if (pre_vdm) {
          const uint64_t ret_vdm = q->retired_ord[HK_SYNC_VDM];
