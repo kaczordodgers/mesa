@@ -416,6 +416,8 @@ struct coalesced_record {
    uint16_t compute_vdm_barriers[32];
    uint16_t compute_cdm_barriers[32];
    uint64_t compute_flags[32];
+   uint32_t compute_ts_start[32];
+   uint32_t compute_ts_end[32];
 };
 
 static struct coalesced_record coalesced_log[16];
@@ -581,6 +583,8 @@ inspect_coalesced_submit(struct agx_device *dev, struct drm_asahi_submit *submit
             rec->compute_vdm_barriers[rec->computes] = h->vdm_barrier;
             rec->compute_cdm_barriers[rec->computes] = h->cdm_barrier;
             rec->compute_flags[rec->computes] = cc->flags;
+            rec->compute_ts_start[rec->computes] = cc->ts.start.handle;
+            rec->compute_ts_end[rec->computes] = cc->ts.end.handle;
          }
          rec->computes++;
       } else if (h->cmd_type == DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS) {
@@ -5656,6 +5660,59 @@ main(int argc, char **argv)
    }
    if (argc == 2 && !strcmp(argv[1], "explicit-barriers")) {
       run_explicit_barrier_checks(screen);
+      goto done;
+   }
+   if (argc == 2 && !strcmp(argv[1], "pending-ts-no-query-access")) {
+      const uint64_t saved_features = dev->params.features;
+      const uint32_t saved_max_cmds = dev->params.max_commands_per_submission;
+      int (*saved_submit)(struct agx_device *, struct drm_asahi_submit *,
+                          struct agx_submit_virt *) = dev->ops.submit;
+      dev->ops.submit = inspect_coalesced_submit;
+      dev->params.max_commands_per_submission = 64;
+      dev->params.features =
+         saved_features | DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+
+      struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
+      CHECK(pctx);
+      struct agx_context *ctx = agx_context(pctx);
+      current_ctx = ctx;
+
+      struct pipe_resource *buf0 = pipe_buffer_create(
+         screen, PIPE_BIND_SHADER_BUFFER, PIPE_USAGE_DEFAULT, 256);
+      CHECK(buf0);
+      const uint32_t fill = 0x12345678u;
+
+      coalesced_calls = 0;
+      pctx->clear_buffer(pctx, buf0, 0, 256, &fill, sizeof(fill));
+      CHECK(ctx->batch && agx_batch_is_compute(ctx->batch));
+      agx_flush_batch(ctx, ctx->batch);
+      CHECK(ctx->pending.batches.size > 0);
+
+      struct pipe_query *pq =
+         pctx->create_query(pctx, PIPE_QUERY_TIMESTAMP, 0);
+      CHECK(pq);
+      CHECK(pctx->end_query(pctx, pq));
+      pctx->flush(pctx, NULL, 0);
+
+      CHECK(coalesced_calls == 1 && coalesced_log[0].computes == 1);
+      const uint32_t ts_start = coalesced_log[0].compute_ts_start[0];
+      const uint32_t ts_end = coalesced_log[0].compute_ts_end[0];
+      const uint64_t flags = coalesced_log[0].compute_flags[0];
+      const bool no_qa = (flags & DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS) != 0;
+      fprintf(stderr,
+              "pending-ts-no-query-access: ts_start=%u ts_end=%u flags=0x%" PRIx64
+              " no_query_access=%d\n",
+              ts_start, ts_end, flags, no_qa);
+      CHECK(ts_start != 0 && ts_end != 0);
+      CHECK(!no_qa);
+
+      agx_sync_all(ctx, "pending-ts-no-query-access");
+      pctx->destroy_query(pctx, pq);
+      pipe_resource_reference(&buf0, NULL);
+      dev->ops.submit = saved_submit;
+      dev->params.features = saved_features;
+      dev->params.max_commands_per_submission = saved_max_cmds;
+      pctx->destroy(pctx);
       goto done;
    }
 
