@@ -5101,39 +5101,6 @@ lower_g17g_gather_offset(nir_builder *b, nir_instr *instr, void *data)
    nir_tex_instr_remove_src(tex, offset_idx);
    return true;
 }
-enum agx_fsq_op {
-   AGX_FSQ_OP_CONST = 0,
-   AGX_FSQ_OP_ATTR,
-   AGX_FSQ_OP_UBO,
-   AGX_FSQ_OP_FADD,
-   AGX_FSQ_OP_FSUB,
-   AGX_FSQ_OP_FMUL,
-   AGX_FSQ_OP_FFMA,
-   AGX_FSQ_OP_FNEG,
-   AGX_FSQ_OP_FABS,
-   AGX_FSQ_OP_FMIN,
-   AGX_FSQ_OP_FMAX,
-   AGX_FSQ_OP_FSAT,
-   AGX_FSQ_OP_FDIV,
-   AGX_FSQ_OP_FRCP,
-};
-
-#define AGX_FSQ_MAX_OPS 96
-
-struct agx_fsq_instr {
-   uint8_t op;
-   uint8_t src[3];
-   uint16_t slot;
-   uint32_t imm;
-};
-
-struct agx_fsq_pos_prog {
-   uint8_t num_ops;
-   uint8_t pos_reg[4];
-   uint32_t attr_mask;
-   uint32_t ubo_mask;
-   struct agx_fsq_instr ops[AGX_FSQ_MAX_OPS];
-};
 
 /* Reject extreme/ill-conditioned clip-space w and NDC coordinates where
  * fp32 rasterizer precision degrades or perspective division can overflow. */
@@ -6005,15 +5972,156 @@ agx_shader_reads_cb0(nir_shader *nir)
    return false;
 }
 
+/* The lowered shader depends on the API NIR, these two options and what the
+ * cache is already keyed on: the build, the chip and the debug flags. */
 static void
-agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
-                      nir_shader *nir, bool support_lod_bias, bool robust)
+agx_lowered_shader_cache_key(struct disk_cache *cache,
+                             const struct agx_uncompiled_shader *so,
+                             bool support_lod_bias, bool robust, cache_key key)
 {
+   struct {
+      char name[16];
+      blake3_hash nir;
+      uint8_t support_lod_bias;
+      uint8_t robust;
+   } data = {
+      .name = "lowered shader",
+      .support_lod_bias = support_lod_bias,
+      .robust = robust,
+   };
+   static_assert(sizeof(data) == 16 + sizeof(blake3_hash) + 2, "no padding");
+
+   _mesa_blake3_compute(so->early_serialized_nir.data,
+                        so->early_serialized_nir.size, data.nir);
+   disk_cache_compute_key(cache, &data, sizeof(data), key);
+}
+
+/* Store everything agx_shader_initialize() derives from the API NIR, behind a
+ * hash of it: a cache that the application provides has no checksum. */
+static void
+agx_store_lowered_shader(struct disk_cache *cache, const cache_key key,
+                         const struct agx_uncompiled_shader *so)
+{
+   struct blob blob;
+   blob_init(&blob);
+
+   const intptr_t hash = blob_reserve_bytes(&blob, sizeof(blake3_hash));
+   const intptr_t info = blob_reserve_bytes(&blob, sizeof(so->info));
+   blob_write_uint8(&blob, so->info.fsq_pos != NULL);
+   if (so->info.fsq_pos)
+      blob_write_bytes(&blob, so->info.fsq_pos, sizeof(*so->info.fsq_pos));
+   blob_write_uint8(&blob, so->uses_bindless_samplers);
+   blob_write_uint8(&blob, so->has_xfb_info);
+   blob_write_bytes(&blob, so->xfb_strides, sizeof(so->xfb_strides));
+   blob_write_uint32(&blob, so->source_hash);
+   blob_write_bytes(&blob, so->nir_blake3, sizeof(so->nir_blake3));
+   blob_write_bytes(&blob, so->serialized_nir.data, so->serialized_nir.size);
+
+   if (!blob.out_of_memory && !so->serialized_nir.out_of_memory) {
+      static const struct agx_fsq_pos_prog *const no_prog = NULL;
+      memcpy(blob.data + info, &so->info, sizeof(so->info));
+      memcpy(blob.data + info + offsetof(__typeof__(so->info), fsq_pos),
+             &no_prog, sizeof(no_prog));
+      _mesa_blake3_compute(blob.data + info, blob.size - info,
+                           blob.data + hash);
+      disk_cache_put(cache, key, blob.data, blob.size, NULL);
+   }
+
+   blob_finish(&blob);
+}
+
+static bool
+agx_load_lowered_shader(struct disk_cache *cache, const cache_key key,
+                        struct agx_uncompiled_shader *so)
+{
+   size_t size;
+   void *buffer = disk_cache_get(cache, key, &size);
+   if (!buffer)
+      return false;
+
+   __typeof__(so->info) info;
+   struct agx_fsq_pos_prog fsq_pos;
+   uint32_t xfb_strides[ARRAY_SIZE(so->xfb_strides)];
+
+   struct blob_reader blob;
+   blob_reader_init(&blob, buffer, size);
+   blake3_hash stored_hash, hash;
+   blob_copy_bytes(&blob, stored_hash, sizeof(stored_hash));
+   _mesa_blake3_compute(blob.current, blob.end - blob.current, hash);
+   if (blob.overrun || memcmp(hash, stored_hash, sizeof(hash))) {
+      free(buffer);
+      return false;
+   }
+
+   blob_copy_bytes(&blob, &info, sizeof(info));
+   const uint8_t has_fsq_pos = blob_read_uint8(&blob);
+   if (has_fsq_pos)
+      blob_copy_bytes(&blob, &fsq_pos, sizeof(fsq_pos));
+   const uint8_t uses_bindless_samplers = blob_read_uint8(&blob);
+   const uint8_t has_xfb_info = blob_read_uint8(&blob);
+   blob_copy_bytes(&blob, xfb_strides, sizeof(xfb_strides));
+   const uint32_t source_hash = blob_read_uint32(&blob);
+   blake3_hash nir_blake3;
+   blob_copy_bytes(&blob, nir_blake3, sizeof(nir_blake3));
+   const size_t nir_size = blob.end - blob.current;
+
+   bool ok = !blob.overrun;
+   info.fsq_pos = NULL;
+   if (ok && has_fsq_pos) {
+      info.fsq_pos = malloc(sizeof(fsq_pos));
+      if (info.fsq_pos)
+         *info.fsq_pos = fsq_pos;
+      else
+         ok = false;
+   }
+
+   if (ok) {
+      blob_init(&so->serialized_nir);
+      ok = blob_write_bytes(&so->serialized_nir, blob.current, nir_size);
+      if (!ok) {
+         blob_finish(&so->serialized_nir);
+         free(info.fsq_pos);
+      }
+   }
+
+   if (ok) {
+      so->info = info;
+      so->uses_bindless_samplers = uses_bindless_samplers;
+      so->has_xfb_info = has_xfb_info;
+      memcpy(so->xfb_strides, xfb_strides, sizeof(xfb_strides));
+      so->source_hash = source_hash;
+      memcpy(so->nir_blake3, nir_blake3, sizeof(so->nir_blake3));
+   }
+
+   free(buffer);
+   return ok;
+}
+
+static void
+agx_shader_initialize(struct agx_screen *screen,
+                      struct agx_uncompiled_shader *so, nir_shader *nir,
+                      bool support_lod_bias, bool robust)
+{
+   struct agx_device *dev = &screen->dev;
+
    if (nir->info.stage == MESA_SHADER_KERNEL)
       nir->info.stage = MESA_SHADER_COMPUTE;
 
+   so->type = nir->info.stage;
+
    blob_init(&so->early_serialized_nir);
    nir_serialize(&so->early_serialized_nir, nir, true);
+
+   /* Lowering takes longer than anything else in a start with a warm cache */
+   struct disk_cache *cache =
+      so->early_serialized_nir.out_of_memory ? NULL : screen->disk_cache;
+   cache_key lowered_key;
+   if (cache) {
+      agx_lowered_shader_cache_key(cache, so, support_lod_bias, robust,
+                                   lowered_key);
+      if (agx_load_lowered_shader(cache, lowered_key, so))
+         return;
+   }
 
    /* We need to lower robustness before bindings, since robustness lowering
     * affects the bindings used. Buffer image loads and stores are wrapped in an
@@ -6322,7 +6430,6 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
          agx_nir_needs_sample_count(nir);
    }
 
-   so->type = nir->info.stage;
    so->info.lod_bias_samplers = agx_lod_bias_samplers(nir);
 
    if (nir->info.stage == MESA_SHADER_TESS_EVAL) {
@@ -6360,6 +6467,9 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
          so->xfb_strides[i] = xfb->buffers[i].stride;
       }
    }
+
+   if (cache)
+      agx_store_lowered_shader(cache, lowered_key, so);
 }
 
 static bool
@@ -6448,7 +6558,7 @@ agx_precompile_shader_async(void *job, void *gdata, int thread_index)
    }
 
    if (so->precompile.nir) {
-      agx_shader_initialize(dev, so, so->precompile.nir,
+      agx_shader_initialize(screen, so, so->precompile.nir,
                             so->precompile.support_lod_bias,
                             so->precompile.robust);
       ralloc_free(so->precompile.nir);
@@ -6563,7 +6673,7 @@ agx_create_shader_state(struct pipe_context *pctx,
       return so;
    }
 
-   agx_shader_initialize(dev, so, nir, ctx->support_lod_bias, ctx->robust);
+   agx_shader_initialize(screen, so, nir, ctx->support_lod_bias, ctx->robust);
    mesa_shader_stage next_stage = nir->info.next_stage;
 
    /* We're done with the NIR, throw it away */
@@ -6615,7 +6725,6 @@ agx_create_compute_state(struct pipe_context *pctx,
 {
    struct agx_context *ctx = agx_context(pctx);
    struct agx_screen *screen = agx_screen(pctx->screen);
-   struct agx_device *dev = &screen->dev;
    struct agx_uncompiled_shader *so =
       rzalloc(NULL, struct agx_uncompiled_shader);
 
@@ -6647,7 +6756,7 @@ agx_create_compute_state(struct pipe_context *pctx,
 
    union asahi_shader_key key = {0};
 
-   agx_shader_initialize(dev, so, nir, ctx->support_lod_bias, ctx->robust);
+   agx_shader_initialize(screen, so, nir, ctx->support_lod_bias, ctx->robust);
    agx_get_shader_variant(screen, &pctx->debug, so, &key);
 
    /* We're done with the NIR, throw it away */

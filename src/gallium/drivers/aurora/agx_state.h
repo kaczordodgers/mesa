@@ -451,6 +451,41 @@ struct agx_corner_key {
 };
 static_assert(sizeof(struct agx_corner_key) == 16, "no implicit padding");
 
+/* Straight-line evaluator for gl_Position, see agx_nir_extract_fsq_pos_prog() */
+enum agx_fsq_op {
+   AGX_FSQ_OP_CONST = 0,
+   AGX_FSQ_OP_ATTR,
+   AGX_FSQ_OP_UBO,
+   AGX_FSQ_OP_FADD,
+   AGX_FSQ_OP_FSUB,
+   AGX_FSQ_OP_FMUL,
+   AGX_FSQ_OP_FFMA,
+   AGX_FSQ_OP_FNEG,
+   AGX_FSQ_OP_FABS,
+   AGX_FSQ_OP_FMIN,
+   AGX_FSQ_OP_FMAX,
+   AGX_FSQ_OP_FSAT,
+   AGX_FSQ_OP_FDIV,
+   AGX_FSQ_OP_FRCP,
+};
+
+#define AGX_FSQ_MAX_OPS 96
+
+struct agx_fsq_instr {
+   uint8_t op;
+   uint8_t src[3];
+   uint16_t slot;
+   uint32_t imm;
+};
+
+struct agx_fsq_pos_prog {
+   uint8_t num_ops;
+   uint8_t pos_reg[4];
+   uint32_t attr_mask;
+   uint32_t ubo_mask;
+   struct agx_fsq_instr ops[AGX_FSQ_MAX_OPS];
+};
+
 struct agx_uncompiled_shader {
    struct pipe_shader_state base;
    mesa_shader_stage type;
