@@ -14291,14 +14291,17 @@ hk_sync_strip_dead_clear_vdms(
       for (uint32_t k = 0; k < cdm_ring_count; ++k) {
          const uint32_t slot = (cdm_ring_start + k) % HK_SYNC_RECENT_CDM;
          struct hk_sync_cdm_rec *e = &q->recent_cdm[slot];
-         if (e->vdm_wait > base_vdm) {
-            uint64_t mapped_vdm = e->vdm_wait;
-            sync_remap_vdm_ord_pair_strip(&mapped_vdm, NULL, base_vdm, vdm_map,
-                                          old_vdm);
-            if (mapped_vdm != e->vdm_wait) {
-               undo_save_cdm(q, slot);
-               e->vdm_wait = mapped_vdm;
-            }
+         if (e->vdm_wait <= base_vdm)
+            continue;
+         const uint64_t off = e->vdm_wait - base_vdm;
+         if (off > old_vdm)
+            continue;
+         /* Only the newest wait is recorded. When every VDM up to it is
+          * stripped, stay at base_vdm: older ones may matter still. */
+         const uint64_t mapped = base_vdm + vdm_map[off].index;
+         if (e->vdm_wait != mapped) {
+            undo_save_cdm(q, slot);
+            e->vdm_wait = mapped;
          }
       }
 

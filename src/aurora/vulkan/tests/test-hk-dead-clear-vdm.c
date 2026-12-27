@@ -1453,13 +1453,11 @@ test_sync_strip_remaps_recent_cdm_vdm_wait(void)
          assert(res2[0].barrier_ta[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE);
       }
 
-      /* 2. Cross-submission corruption guard:
+      /* 2. A second strip leaves the record alone:
        *    Submit 1: [dead-clear v0, GFX_MEM writer v1, pure_opt_img 2D c0
-       *    waiting on v1]. Without remapping, c0.vdm_wait stays 2 while
-       *    submitted[VDM] drops to 1; Submit 2's leading dead-clear strip
-       *    (base_vdm=1, vdm_map[1]={0,0}) would then mistake c0.vdm_wait==2
-       *    for Submit 2's stripped VDM and zero it, letting Submit 3's 3D VS
-       *    skip the GFX_MEM producer! */
+       *    waiting on v1], Submit 2: a leading dead-clear strip. c0's record
+       *    names ordinal 1 after both, and Submit 3's 3D VS keeps its TA wait
+       *    because v1 wrote GFX_MEM. */
       {
          struct hk_device dev;
          init_dev(&dev, chip, DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES);
@@ -1543,10 +1541,76 @@ test_sync_strip_remaps_recent_cdm_vdm_wait(void)
          assert(res3[0].prior_ta[HK_SYNC_CDM] == 1);
       }
 
+      /* 2b. The stripped VDM was the newest one the CDM waited on, and an
+       *     earlier submission's GFX_MEM render (ordinal 1) was older. Only
+       *     the newest ordinal is recorded, so the record must still cover
+       *     ordinal 1 after the strip: Submit 3's 3D VS keeps its TA wait. */
+      {
+         struct hk_device dev;
+         init_dev(&dev, chip, DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES);
+         struct hk_queue queue;
+         init_queue(&queue, &dev);
+         struct hk_sync_queue *q = &queue.sync;
+
+         struct hk_cmd_buffer cb1;
+         struct hk_cs w1;
+         init_cmd(&cb1, &dev);
+         init_vdm_cs(&cb1, &w1, 1, HK_SYNC_GFX | HK_SYNC_GFX_MEM, W, H);
+         w1.stats.cmds = 1;
+         w1.sync.att_img_dims = HK_IMG_DIM_2D;
+         struct hk_cmd_buffer *sub1[1] = {&cb1};
+         struct hk_sync_resolved res1[1] = {0};
+         assert(hk_sync_resolve_submit_ex(&queue, sub1, 1, false, false, 0,
+                                          res1, NULL));
+
+         struct hk_cmd_buffer cb2;
+         struct hk_cs drop, c0;
+         init_cmd(&cb2, &dev);
+         init_vdm_cs(&cb2, &drop, 1, HK_SYNC_GFX, W, H);
+         init_cdm_cs(&cb2, &c0, 2, HK_SYNC_COMPUTE);
+         c0.stats.cmds = 1;
+         c0.sync.cdm_pure_opt_img_cmds = 1;
+         c0.sync.cdm_write_img_dims = HK_IMG_DIM_2D;
+         c0.sync.dep[HK_SYNC_VDM].cut = &drop;
+         c0.sync.dep[HK_SYNC_VDM].prior = HK_SYNC_GFX_MEM;
+
+         struct hk_sync_vdm_pre_state pre2;
+         hk_sync_capture_vdm_pre_state(q, &pre2);
+         const uint64_t base2[HK_SYNC_NUM_SQ] = {
+            q->submitted[HK_SYNC_VDM], q->submitted[HK_SYNC_CDM],
+         };
+         struct hk_cmd_buffer *sub2[1] = {&cb2};
+         struct hk_sync_resolved res2[2] = {0};
+         assert(hk_sync_resolve_submit_ex(&queue, sub2, 1, false, false, 0,
+                                          res2, NULL));
+         uint32_t sq2 = 1;
+         const bool strip2[2] = {true, false};
+         struct hk_sync_vdm_remap map2[2];
+         assert(hk_sync_strip_dead_clear_vdms(q, sub2, 1, base2, &sq2, res2, 2,
+                                              strip2, map2, &pre2) == 1);
+
+         struct hk_cmd_buffer cb3;
+         struct hk_cs r3;
+         init_cmd(&cb3, &dev);
+         init_vdm_cs(&cb3, &r3, 1, HK_SYNC_GFX, W, H);
+         r3.stats.cmds = 1;
+         r3.sync.vtx_images = true;
+         r3.sync.vtx_img_bloom = UINT64_C(1) << 3;
+         r3.sync.vtx_img_dims = HK_IMG_DIM_3D;
+         r3.sync.dep[HK_SYNC_CDM].prior = HK_SYNC_COMPUTE;
+         r3.sync.dep_ta[HK_SYNC_CDM].prior = HK_SYNC_COMPUTE;
+         struct hk_cmd_buffer *sub3[1] = {&cb3};
+         struct hk_sync_resolved res3[1] = {0};
+         assert(hk_sync_resolve_submit_ex(&queue, sub3, 1, false, false, 0,
+                                          res3, NULL));
+         assert(q->recent_cdm[0].vdm_wait == 1);
+         assert(res3[0].prior_ta[HK_SYNC_CDM] == 1);
+      }
+
       /* 3. Whole submission falls away:
        *    (a) All VDMs of Submit 2 stripped (new_vdm == 0, vdm_map[1].index
        *        == 0) while a CDM waited on the stripped VDM -> vdm_wait remaps
-       *        to vdm_map[1].prior (ordinal 1 <= submitted[VDM]).
+       *        to base_vdm (ordinal 1 <= submitted[VDM]).
        *    (b) Kernel refusal / packed_atomic_retry rollback via
        *        hk_sync_queue_undo_rollback() restores q->recent_cdm[]
        *        byte-for-byte, both inline and across cdm_full overflow. */
