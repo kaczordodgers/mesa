@@ -747,8 +747,7 @@ st_bind_egl_image(struct gl_context *ctx,
       break;
    }
 
-   if (stimg->yuv_range == __DRI_YUV_FULL_RANGE)
-      texObj->yuv_full_range = true;
+   texObj->yuv_full_range = stimg->yuv_range == __DRI_YUV_FULL_RANGE;
 
    texObj->yuv_chroma_siting_x =
       yuv_chroma_siting_to_pipe(stimg->yuv_chroma_siting_x);
