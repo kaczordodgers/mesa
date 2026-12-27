@@ -23088,14 +23088,24 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
              * release. Release class 1 for explicit-early updates too
              * (acquired ahead of SR2/SR39 via WAIT_PIX(1)): colourless
              * depthless fragments otherwise exit with class 1 still held. */
-            if ((I->imm & 2) &&
-                (!agx3_pixel_release(enc, 1, false, 0, bytes, &len) ||
-                 !agx3_append(emission, bytes, len)))
-               AGX3_REFUSE(I);
-            if (I->imm & 2) {
+            /* A split main part that took class 1 with its interlock keeps it:
+             * the linked epilog is told that class 1 is held
+             * (agx3_pixel_held), may run the tests itself, and must not take
+             * class 1 again behind pair 0. The epilog's release, or its final
+             * one, gives it up. */
+            const bool keep_class1 =
+               interlock && !ctx->key->secondary && ctx->key->no_stop &&
+               class1_held && !force_early;
+            if ((I->imm & 2) && !keep_class1) {
+               if (!agx3_pixel_release(enc, 1, false, 0, bytes, &len) ||
+                   !agx3_append(emission, bytes, len))
+                  AGX3_REFUSE(I);
+               /* This does not set class1_ever_used: class 1 is free again, so
+                * an interlock behind this update can still take it together
+                * with pair 0 when the linker upgrades its wait for an epilog
+                * that runs the tests. */
                class1_held = false;
                class1_from_main = false;
-               class1_ever_used = true;
             }
             outstanding = 0;
             ctx->agx3_staging_halfs =

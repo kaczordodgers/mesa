@@ -436,3 +436,62 @@ TEST(Agx3InterlockEpilogPixwait, StandaloneEpilogSkipsHeldPair0AndClass1)
       }
    }
 }
+
+/* A split main part whose late coverage update runs the tests behind its
+ * interlock (pixwait 0xd). What it reports as held to the epilog has to be what
+ * the program holds at its end.
+ */
+TEST(Agx3InterlockEpilogPixwait, LateCoverageUpdateHeldMask)
+{
+   for (const target_case &t : agx3_targets) {
+      for (unsigned samples : {1u, 2u, 4u}) {
+         SCOPED_TRACE(t.name);
+         SCOPED_TRACE(samples);
+
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "interlock, late coverage");
+         nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 8);
+
+         nir_begin_invocation_interlock(&b);
+         nir_def *prev = nir_load_global(&b, 4, 32, addr);
+         nir_def *live = nir_bcsel(
+            &b, nir_flt_imm(&b, nir_channel(&b, prev, 0), 0.5),
+            nir_imm_intN_t(&b, 0, 16), nir_imm_intN_t(&b, 0xff, 16));
+         nir_sample_mask_agx(&b, nir_imm_intN_t(&b, 0xff, 16), live);
+         nir_export_agx(&b, prev, .base = AGX_ABI_FOUT_COLOUR(0));
+
+         b.shader->info.io_lowered = true;
+         b.shader->info.fs.uses_discard = true;
+         b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
+
+         struct agx_shader_key key = {};
+         agx_device_key_set_target(&key.dev, t.chip);
+         key.no_stop = true;
+         key.no_preamble = true;
+         key.reserved_preamble = 16;
+         key.fs.nr_samples = samples;
+
+         struct agx_shader_part part = {};
+         const bool ok = agx_compile_shader_nir(b.shader, &key, &part);
+         ralloc_free(b.shader);
+         ASSERT_TRUE(ok) << agx_last_compile_refusal();
+
+         uint64_t held = 0;
+         bool took_class1 = false;
+         for (const auto &op :
+              decode_binary_ops(&key.dev, (const uint8_t *)part.binary,
+                                part.info.binary_size)) {
+            if (op.mn == AGX3_MN_pixwait && op.f14 != 0x200) {
+               held |= op.f14;
+               took_class1 |= (op.f14 & 1) != 0;
+            } else if (op.mn == AGX3_MN_pixrel) {
+               held &= ~op.f14;
+            }
+         }
+         EXPECT_TRUE(took_class1);
+         EXPECT_EQ(held & 0xc, 0xcu);
+         EXPECT_EQ(part.info.agx3_pixel_held & 0xd, held);
+         free(part.binary);
+      }
+   }
+}

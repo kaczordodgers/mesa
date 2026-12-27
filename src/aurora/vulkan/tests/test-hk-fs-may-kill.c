@@ -5536,12 +5536,27 @@ check_split_interlock_epilog_link(enum agx_chip chip)
       bool blend;
       bool a2c;
       bool cond_discard;
+      /* Discards ahead of the interlock, which then only reads memory. */
+      bool discard_first;
+      bool read_only;
+      /* 0 is the full mask. */
+      uint8_t sample_mask;
    } cases[] = {
       {1, false, true, false, false, true},
       {4, false, true, false, false, true},
       {1, true, false, true, false, false},
       {4, false, false, false, true, false},
       {1, false, false, true, false, false},
+      /* The epilog runs the tests of a main part that has a coverage update
+       * of its own, ahead of the interlock or behind it. */
+      {1, false, false, false, true, false, true, true},
+      {2, false, false, false, true, false, true, true},
+      {4, false, false, false, true, false, true, true},
+      {2, false, false, false, false, false, true, true, 0x1},
+      {4, false, false, false, false, false, true, true, 0x5},
+      {1, false, false, false, true, true, false, true},
+      {2, false, false, false, false, true, false, true, 0x1},
+      {4, false, false, false, false, true, false, true, 0x5},
    };
 
    const bool is_agx3d = agx_chip_is_agx3d(chip);
@@ -5603,10 +5618,16 @@ check_split_interlock_epilog_link(enum agx_chip chip)
       nir_deref_instr *ssbo_deref =
          nir_build_deref_cast(&b, ssbo, nir_var_mem_ssbo, glsl_uint_type(), 4);
 
+      if (cases[ci].discard_first) {
+         nir_def *x = nir_channel(&b, nir_load_frag_coord(&b), 0);
+         nir_discard_if(&b, nir_flt_imm(&b, x, 8.0));
+      }
+
       nir_begin_invocation_interlock(&b);
       nir_def *prev = nir_load_deref(&b, ssbo_deref);
       nir_def *next = nir_iadd_imm(&b, prev, 1);
-      nir_store_deref(&b, ssbo_deref, next, 0x1);
+      if (!cases[ci].read_only)
+         nir_store_deref(&b, ssbo_deref, next, 0x1);
       nir_end_invocation_interlock(&b);
       b.shader->info.num_ssbos = 1;
 
@@ -5626,9 +5647,11 @@ check_split_interlock_epilog_link(enum agx_chip chip)
       }
       nir_shader_gather_info(b.shader, b.impl);
 
+      const uint16_t sample_mask =
+         cases[ci].sample_mask ? cases[ci].sample_mask : 0xff;
       struct vk_multisample_state ms = {
          .rasterization_samples = cases[ci].samples,
-         .sample_mask = 0xff,
+         .sample_mask = sample_mask,
       };
       struct vk_graphics_pipeline_state state = {.ms = &ms};
       if (cases[ci].a2c)
@@ -5655,7 +5678,7 @@ check_split_interlock_epilog_link(enum agx_chip chip)
       struct vk_dynamic_graphics_state dyn;
       vk_dynamic_graphics_state_init(&dyn);
       dyn.ms.rasterization_samples = cases[ci].samples;
-      dyn.ms.sample_mask = 0xff;
+      dyn.ms.sample_mask = sample_mask;
       dyn.ms.alpha_to_coverage_enable = cases[ci].a2c;
       dyn.cb.attachment_count = 1;
       dyn.cb.color_write_enables = 0x1;
@@ -5708,7 +5731,10 @@ check_split_interlock_epilog_link(enum agx_chip chip)
                CHECK(held == 0 && released == 0);
             } else {
                CHECK(entry_count == 1);
-               CHECK(!(mask & released));
+               /* The coverage update ahead of an interlock has its own class 1
+                * bracket. Nothing else may take a class twice. */
+               const uint32_t once = cases[ci].discard_first ? ~0x1u : ~0u;
+               CHECK(!(mask & released & once));
                CHECK(!(mask & held));
                if ((mask & 0x1u) && (held & 0xcu))
                   CHECK(!"class 1 acquired while pair 0 is held");
@@ -5721,6 +5747,7 @@ check_split_interlock_epilog_link(enum agx_chip chip)
                released |= held;
                held = 0;
             } else {
+               CHECK(!(mask & ~held));
                released |= mask;
                held &= ~mask;
             }
