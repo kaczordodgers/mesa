@@ -251,6 +251,19 @@ struct hk_device {
     * read-only shadow mapping is scoped strictly to fixed-function VDM
     * readers (index / indirect args) without raising alias_live. Atomic. */
    uint32_t ro_shadow_live;
+   /* Subset of ro_shadow_live whose buffer can be written outside self-flushing
+    * TRANSFER_DST paths (i.e. shader/BDA/XFB/AS writable or missing
+    * hk_buffer_sparse_unmapped_dst()). Only these buffers require
+    * FLUSH_MEMORY / HK_ALIAS_SITE_RO_SHADOW on potentially buffer-writing
+    * compute streams, events, and render stores. Atomic. */
+   uint32_t ro_shadow_writable_live;
+   /* With host_alias.dynamic: live read-only sampled sparse image tile alias
+    * groups (sa->ro_alias_events > 0, sparse_ro_only images sharing physical
+    * pages with zero writable/direct refs). Writes to sparse_ro_only images
+    * are already self-flushing via sparse_ro_xfer_write /
+    * hk_cmd_finish_sparse_ro_xfer_write(), so this count never triggers
+    * device-wide FLUSH_MEMORY or HK_ALIAS_SITE_RO_SHADOW patching. Atomic. */
+   uint32_t sparse_ro_img_alias_live;
    /* With host_alias.dynamic: live writable tile aliasing restricted strictly
     * to VK_IMAGE_TILING_OPTIMAL single-VA sparse images (no sparse buffer,
     * linear sparse image, or direct non-sparse binding shares those pages).
@@ -1199,9 +1212,10 @@ unsigned hk_device_patch_alias_sites(struct hk_device *dev);
 unsigned hk_device_patch_linear_image_sites(struct hk_device *dev);
 
 /* Writes only the HK_ALIAS_SITE_RO_SHADOW patch sites (e.g. SetEvent2 and
- * G18G stream ends) of live executable command buffers when the first scoped
- * sparse-residency RO shadow is materialized, leaving mid-stream compute
- * barriers untouched. */
+ * G18G stream ends on streams that may write a sparse buffer) of live
+ * executable command buffers when the first non-transfer-writable scoped
+ * sparse-residency RO shadow is materialized, leaving read-only,
+ * image-only, non-sparse SSBO, and mid-stream compute barriers untouched. */
 unsigned hk_device_patch_ro_shadow_sites(struct hk_device *dev);
 void hk_device_ro_shadow_began(struct hk_device *dev);
 
@@ -1224,6 +1238,36 @@ hk_device_ro_shadow_put(struct hk_device *dev)
 {
    if (dev->host_alias.dynamic)
       p_atomic_dec(&dev->ro_shadow_live);
+}
+
+static inline bool
+hk_device_ro_shadow_writable_add(struct hk_device *dev)
+{
+   if (!dev->host_alias.dynamic)
+      return false;
+   return p_atomic_inc_return(&dev->ro_shadow_writable_live) == 1;
+}
+
+static inline void
+hk_device_ro_shadow_writable_put(struct hk_device *dev)
+{
+   if (dev->host_alias.dynamic)
+      p_atomic_dec(&dev->ro_shadow_writable_live);
+}
+
+static inline bool
+hk_device_sparse_ro_img_alias_add(struct hk_device *dev)
+{
+   if (!dev->host_alias.dynamic)
+      return false;
+   return p_atomic_inc_return(&dev->sparse_ro_img_alias_live) == 1;
+}
+
+static inline void
+hk_device_sparse_ro_img_alias_put(struct hk_device *dev)
+{
+   if (dev->host_alias.dynamic)
+      p_atomic_dec(&dev->sparse_ro_img_alias_live);
 }
 
 static inline bool

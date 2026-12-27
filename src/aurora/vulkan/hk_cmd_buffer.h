@@ -2432,8 +2432,11 @@ struct hk_graphics_state {
    /* A bound graphics program reads or writes a storage image. */
    bool shaders_use_storage_images;
    /* Per-stage bitmasks backing shaders_write_memory / shaders_use_storage_images
-    * so hk_cmd_bind_graphics_shader() updates them in O(1). */
+    * and buffer vs image write classes so hk_cmd_bind_graphics_shader() updates
+    * them in O(1). */
    uint32_t shaders_write_memory_mask;
+   uint32_t shaders_write_buf_mask;
+   uint32_t shaders_write_img_mask;
    uint32_t shaders_use_storage_images_mask;
 
    struct hk_rendering_state render;
@@ -3700,6 +3703,14 @@ struct hk_cs {
     * memory-scoped flush for has_unflushed_sparse_xfer_dst, keeping submit
     * packing (hk_pack_run_member()) from stripping FLUSH_MEMORY across CBs. */
    bool sparse_xfer_dst_end_flush;
+   /* AGX3 CDM: set whenever a launch in this CDM stream could write to a
+    * non-transfer-only SPARSE_RESIDENCY_BIT buffer (BDA/physical writes,
+    * bound/push sparse writable SSBO/texel-buffer descriptors, UAB sets,
+    * descriptor buffers, RT/AS/XFB-counter writes, or non-compute stages with
+    * memory/XFB writes). Cleared only by a memory-scoped CDM flush so
+    * ro_shadow_writable_live and HK_ALIAS_SITE_RO_SHADOW stay off unrelated
+    * read-only, optimal-image-only, and non-sparse SSBO streams. */
+   bool may_write_ro_shadow_buf;
 
    /* AGX3 CDM: sticky deferred visibility obligation from a TRANSFER_WRITE ->
     * non-TRANSFER barrier recorded while this stream holds transfer writes.
@@ -5495,6 +5506,9 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->has_unflushed_sparse_xfer_dst =
          a->current != a->memory_flush_end &&
          (a->has_unflushed_sparse_xfer_dst || b->has_unflushed_sparse_xfer_dst);
+      a->may_write_ro_shadow_buf =
+         a->current != a->memory_flush_end &&
+         (a->may_write_ro_shadow_buf || b->may_write_ro_shadow_buf);
       a->sparse_xfer_dst_end_flush =
          a->current == a->memory_flush_end && b->sparse_xfer_dst_end_flush;
       a->pending_indirect_geom_word = NULL;
@@ -5554,6 +5568,9 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->has_unflushed_sparse_xfer_dst =
          a->current != a->memory_flush_end &&
          (a->has_unflushed_sparse_xfer_dst || b->has_unflushed_sparse_xfer_dst);
+      a->may_write_ro_shadow_buf =
+         a->current != a->memory_flush_end &&
+         (a->may_write_ro_shadow_buf || b->may_write_ro_shadow_buf);
       a->sparse_xfer_dst_end_flush =
          a->current == a->memory_flush_end && b->sparse_xfer_dst_end_flush;
       a->pending_indirect_geom_word = NULL;
@@ -7383,10 +7400,11 @@ hk_compute_pair_arena_reclaim_last(struct hk_cmd_buffer *cmd,
  * dispatch after it no longer drops it, and a merge that folds a leading
  * barrier over it writes a barrier. */
 enum hk_alias_site_flag {
-   /* Boundary that can separate a CDM primary-VA write from a later VDM or
-    * indirect read through a scoped sparse RO-shadow VA (SetEvent2 and G18G
-    * CDM stream ends). Patched independently when dev->ro_shadow_live > 0
-    * without forcing memory scope onto mid-stream compute barriers. */
+   /* Boundary that can separate a potentially buffer-writing CDM primary-VA
+    * stream from a later VDM or indirect read through a scoped sparse
+    * RO-shadow VA (SetEvent2 and G18G CDM stream ends). Patched independently
+    * when dev->ro_shadow_writable_live > 0 without forcing memory scope onto
+    * mid-stream compute barriers or unrelated non-buffer-writing streams. */
    HK_ALIAS_SITE_RO_SHADOW = BITFIELD_BIT(0),
    /* Boundary that can separate a CDM write possibly targeting a
     * VK_IMAGE_TILING_OPTIMAL sparse image from a later read through a second
@@ -7542,13 +7560,17 @@ void hk_cmd_note_alias_fd_dep(struct hk_cmd_buffer *cmd,
                               const VkDependencyInfo *dep);
 
 /* The shaders of a render may store to memory. Kept where a flush can make the
- * stores visible at every address of the memory. */
+ * stores visible at every address of the memory. @classes carries
+ * HK_RENDER_STORES_BUF and/or HK_RENDER_STORES_IMG (or 0 to fail closed to
+ * both). */
 static inline void
-hk_note_render_stores(struct hk_cmd_buffer *cmd)
+hk_note_render_stores(struct hk_cmd_buffer *cmd, uint8_t classes)
 {
    if (agx_chip_cdm_flush_reaches_render_stores(
           hk_cmd_buffer_device(cmd)->dev.chip))
-      cmd->state.render_stores |= HK_RENDER_STORES_PENDING;
+      cmd->state.render_stores |=
+         HK_RENDER_STORES_PENDING |
+         (classes ? classes : (HK_RENDER_STORES_BUF | HK_RENDER_STORES_IMG));
 }
 
 /* Flush such stores before a dependency that lets later work use their memory,
@@ -12685,6 +12707,7 @@ hk_cdm_note_g17p_inline_strong_tail(struct hk_cmd_buffer *cmd,
       cs->pending_indirect_geom_flush = false;
       cs->pending_indirect_geom_word = NULL;
       cs->pending_opt_img_alias_flush = false;
+      cs->may_write_ro_shadow_buf = false;
    }
    if (cs == cmd->current_cs.cs) {
       cmd->state.cs.cdm_stream_has_images = false;
@@ -12704,6 +12727,102 @@ hk_agx2_shader_uses_images(const struct hk_shader *s,
           s->b.info.sampler_state_count != 0 || s->b.info.uses_sampler_heap ||
           s->b.info.uses_txf || (linked && linked->b.uses_txf) ||
           s->b.info.uses_ray_traversal;
+}
+
+/* Whether a compute-stream shader launch could write to a
+ * SPARSE_RESIDENCY_BIT buffer whose lazy RO shadow may be read by
+ * fixed-function VDM/indirect hardware through a second VA.
+ *
+ * Fail-closed soundness invariants:
+ * - Non-compute stages (emulated VS/TCS/TES/GS/MS/TS) return false only when
+ *   neither writes_external_memory nor xfb_enabled is active.
+ * - Compute shaders with !writes_external_memory (and no ray traversal /
+ *   trace_rays_addr / AS build / RT capture) perform zero external stores.
+ * - Compute shaders with writes_optimal_images_only write exclusively to
+ *   non-buffer VkImages; while dev->alias_live == 0 no VkImage shares physical
+ *   pages with any VkBuffer, so this holds even with BDA, descriptor buffers,
+ *   or UPDATE_AFTER_BIND sets active.
+ * - Otherwise, return false only when the shader is NIR-proven free of
+ *   physical/BDA pointer writes (api->cover_no_physical_writes), no descriptor
+ *   buffer (buffer_active) or UPDATE_AFTER_BIND set (uab_sets_mask) is bound,
+ *   and no bound or push descriptor set has ever held a writable
+ *   SPARSE_RESIDENCY_BIT storage/texel buffer descriptor.
+ */
+static inline bool
+hk_compute_launch_may_write_ro_shadow_buf(const struct hk_cmd_buffer *cmd,
+                                          const struct hk_shader *s,
+                                          const struct hk_api_shader *api)
+{
+   if (!s || cmd->m5_rt_capture || cmd->state.as_build_recording)
+      return true;
+
+   if (s->info.stage != MESA_SHADER_COMPUTE)
+      return s->info.writes_external_memory || cmd->state.gfx.xfb_enabled;
+
+   if (cmd->in_meta) {
+      /* Buffer transfers to sparse buffers on soft-fault chips are already
+       * self-flushing via has_unflushed_sparse_xfer_dst. */
+      if (cmd->sync.xfer_depth &&
+          agx_sparse_unmapped_alias(&hk_cmd_buffer_device(cmd)->dev))
+         return false;
+      return s->info.writes_external_memory &&
+             !s->info.writes_optimal_images_only;
+   }
+
+   const struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
+   if (s->b.info.uses_ray_traversal || desc->root.cs.trace_rays_addr)
+      return true;
+
+   if (!s->info.writes_external_memory || s->info.writes_optimal_images_only)
+      return false;
+
+   if (!api || !api->cover_no_physical_writes || desc->buffer_active != 0 ||
+       desc->uab_sets_mask != 0)
+      return true;
+
+   u_foreach_bit(idx, desc->bound_sets_mask) {
+      const struct hk_descriptor_set *set = desc->sets[idx];
+      if (!set || __atomic_load_n(&set->has_sparse_residency_writable_buf,
+                                  __ATOMIC_ACQUIRE))
+         return true;
+   }
+   u_foreach_bit(idx, desc->push_active) {
+      const struct hk_push_descriptor_set *push_set = desc->push[idx];
+      if (!push_set || push_set->has_sparse_residency_writable_buf)
+         return true;
+   }
+   return false;
+}
+
+/* Whether a precompiled libagx helper launch may write to a non-transfer-only
+ * SPARSE_RESIDENCY_BIT buffer outside self-flushing TRANSFER_DST paths
+ * (which already track has_unflushed_sparse_xfer_dst). */
+static inline bool
+hk_libagx_may_write_ro_shadow_buf(const struct hk_cmd_buffer *cmd,
+                                  enum libagx_program idx)
+{
+   if (cmd->state.as_build_recording)
+      return true;
+
+   switch (idx) {
+   case LIBAGX_COPY_XFB_COUNTERS:
+   case LIBAGX_TRACE_RAYS_SELECT_LAUNCH:
+   case LIBAGX_AGX3_AS_COPY:
+   case LIBAGX_AGX3_AS_SERIALIZE:
+   case LIBAGX_AGX3_AS_DESERIALIZE:
+   case LIBAGX_AGX3_AS_RELINK:
+   case LIBAGX_GEN1_AS_COPY:
+   case LIBAGX_GEN1_AS_SERIALIZE:
+   case LIBAGX_GEN1_AS_DESERIALIZE:
+   case LIBAGX_GEN1_AS_DESERIALIZE_REFERENCES:
+   case LIBAGX_GEN1_AS_REBASE:
+   case LIBAGX_GEN1_AS_RESTORE_RECORDS:
+   case LIBAGX_GEN1_AS_EMPTY:
+   case LIBAGX_GEN1_AS_PATCH_TABLE:
+      return true;
+   default:
+      return false;
+   }
 }
 
 /* Whether a dispatch is known at record time to launch nothing. */
@@ -12781,6 +12900,8 @@ hk_dispatch_with_local_size(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    hk_reserve_scratch(cmd, cs, s);
    hk_dispatch_with_usc(dev, cs, &s->b.info, usc, grid, local_size);
+   if (hk_compute_launch_may_write_ro_shadow_buf(cmd, s, cmd->state.cs.shader))
+      cs->may_write_ro_shadow_buf = true;
    if (uses_images && cs == cmd->current_cs.cs &&
        cs->current != cs->strong_flush_end)
       hk_cdm_note_image_write(cmd, cs, true);

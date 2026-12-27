@@ -250,6 +250,10 @@ struct hk_descriptor_set {
    /* Atomic monotonic flag: true if any fd/dma-buf imported resource has been
     * written or copied into this set. */
    bool has_alias_fd;
+   /* Atomic monotonic flag: true if any writable SPARSE_RESIDENCY_BIT storage
+    * or storage-texel buffer descriptor has been written or copied into this
+    * set. */
+   bool has_sparse_residency_writable_buf;
    /* Atomic monotonic flag: true if any sampler requiring software MIN/MAX
     * emulation (sampler->minmax_flags != 0) has been written, initialized, or
     * copied into this set. */
@@ -368,6 +372,7 @@ struct hk_push_descriptor_set {
    uint8_t gfx_att_img_count;
    bool gfx_img_view_unsafe;
    bool has_alias_fd;
+   bool has_sparse_residency_writable_buf;
    bool has_minmax_sampler;
    uint8_t border_sampler_flags;
    uint8_t data[HK_PUSH_DESCRIPTOR_SET_SIZE];

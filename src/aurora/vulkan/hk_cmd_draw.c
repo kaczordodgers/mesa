@@ -12502,7 +12502,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
    render->barrier_shader_writes =
       (pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT) != 0;
    if (render->barrier_shader_writes)
-      hk_note_render_stores(cmd);
+      hk_note_render_stores(cmd, HK_RENDER_STORES_BUF | HK_RENDER_STORES_IMG);
    render->area = pRenderingInfo->renderArea;
    render->view_mask = pRenderingInfo->viewMask;
    render->layer_count = pRenderingInfo->layerCount;
@@ -18830,6 +18830,8 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
     * minLod candidate classes across stages with min_lod_source, or accesses
     * storage images. */
    bool stage_writes = false;
+   bool stage_writes_buf = false;
+   bool stage_writes_img = false;
    bool stage_uses_storage = false;
    if (shader) {
       if (likely(shader->variant_flags_valid)) {
@@ -18843,11 +18845,32 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
             stage_uses_storage |= hk_shader_uses_storage_images(v);
          }
       }
+      if (unlikely(stage_writes)) {
+         hk_foreach_variant(shader, v) {
+            if (!v->info.writes_external_memory)
+               continue;
+            if (v->info.writes_optimal_images_only) {
+               stage_writes_img = true;
+            } else {
+               stage_writes_buf = true;
+               if (v->info.writes_images)
+                  stage_writes_img = true;
+            }
+         }
+      }
    }
    if (stage_writes)
       cmd->state.gfx.shaders_write_memory_mask |= stage_bit;
    else
       cmd->state.gfx.shaders_write_memory_mask &= ~stage_bit;
+   if (stage_writes_buf)
+      cmd->state.gfx.shaders_write_buf_mask |= stage_bit;
+   else
+      cmd->state.gfx.shaders_write_buf_mask &= ~stage_bit;
+   if (stage_writes_img)
+      cmd->state.gfx.shaders_write_img_mask |= stage_bit;
+   else
+      cmd->state.gfx.shaders_write_img_mask &= ~stage_bit;
    if (stage_uses_storage)
       cmd->state.gfx.shaders_use_storage_images_mask |= stage_bit;
    else
@@ -34191,7 +34214,12 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    }
    if (unlikely(gfx->shaders_write_memory || gfx->xfb_enabled)) {
       cmd->state.gfx.render.barrier_shader_writes = true;
-      hk_note_render_stores(cmd);
+      uint8_t store_classes = 0;
+      if (gfx->xfb_enabled || gfx->shaders_write_buf_mask)
+         store_classes |= HK_RENDER_STORES_BUF;
+      if (gfx->shaders_write_img_mask)
+         store_classes |= HK_RENDER_STORES_IMG;
+      hk_note_render_stores(cmd, store_classes);
    }
    return cs;
 }

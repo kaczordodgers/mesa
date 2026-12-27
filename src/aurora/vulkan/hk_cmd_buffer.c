@@ -478,7 +478,8 @@ hk_cmd_buffer_end_alias_sites(struct hk_cmd_buffer *cmd)
                       (cmd->linear_img_deferred_ro_tex &&
                        p_atomic_read(&dev->live_linear_image_buffer_aliases) > 0);
    if (!scope) {
-      if (cmd->has_ro_shadow_sites && p_atomic_read(&dev->ro_shadow_live) != 0)
+      if (cmd->has_ro_shadow_sites &&
+          p_atomic_read(&dev->ro_shadow_writable_live) != 0)
          hk_cmd_buffer_patch_ro_shadow_sites(cmd);
       if (cmd->has_opt_img_alias_sites &&
           p_atomic_read(&dev->opt_img_alias_live) != 0)
@@ -3225,7 +3226,10 @@ hk_cmd_buffer_merge_control_streams(struct hk_cmd_buffer *cmd)
          const bool indirect_geom_merge =
             agx_chip_indirect_geometry_flush(dev->dev.chip) &&
             cs->has_indirect_groups;
-         const bool ro_shadow_merge = cs->reads_ro_shadow;
+         const bool ro_shadow_merge =
+            cs->reads_ro_shadow &&
+            (last->may_write_ro_shadow_buf ||
+             last->has_unflushed_sparse_xfer_dst);
          if (!g18 && (dep_on_last || indirect_geom_merge || ro_shadow_merge) &&
              last->stats.cmds > 0 && cs->stats.cmds > 0) {
             const bool alias_scope = hk_cmd_alias_scope(cmd);
@@ -3609,12 +3613,22 @@ static bool
 hk_render_stores_may_alias(struct hk_cmd_buffer *cmd)
 {
    const struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   return hk_cmd_alias_scope(cmd) ||
-          (dev->host_alias.dynamic &&
-           (p_atomic_read(&dev->ro_shadow_live) != 0 ||
-            p_atomic_read(&dev->opt_img_alias_live) != 0)) ||
-          (!dev->host_alias.dynamic &&
-           p_atomic_read(&dev->va_alias_resources) != 0);
+   if (hk_cmd_alias_scope(cmd) ||
+       (!dev->host_alias.dynamic &&
+        p_atomic_read(&dev->va_alias_resources) != 0))
+      return true;
+   if (!dev->host_alias.dynamic)
+      return false;
+
+   /* If no explicit write class was recorded (e.g. callers setting
+    * HK_RENDER_STORES_PENDING directly), fail closed to both classes. */
+   const uint8_t cls =
+      cmd->state.render_stores & (HK_RENDER_STORES_BUF | HK_RENDER_STORES_IMG);
+   const bool may_write_buf = !cls || (cls & HK_RENDER_STORES_BUF) != 0;
+   const bool may_write_img = !cls || (cls & HK_RENDER_STORES_IMG) != 0;
+   return (may_write_buf &&
+           p_atomic_read(&dev->ro_shadow_writable_live) != 0) ||
+          (may_write_img && p_atomic_read(&dev->opt_img_alias_live) != 0);
 }
 
 /*
@@ -3893,7 +3907,8 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
          if (((dev->host_alias.dynamic &&
                (agx_chip_g17_m5(dev->dev.chip) ||
                 (agx_chip_is_agx3d(dev->dev.chip) &&
-                 p_atomic_read(&dev->ro_shadow_live) != 0))) ||
+                 cs->may_write_ro_shadow_buf &&
+                 p_atomic_read(&dev->ro_shadow_writable_live) != 0))) ||
               cmd->state.host_event ||
               (hk_cdm_host_flush_needed(dev) &&
                p_atomic_read_relaxed(&dev->has_timestamp_query_pool) &&
@@ -3908,7 +3923,9 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
                     !hk_cdm_visible_completion(dev) &&
                     cs->current == cs->strong_flush_end &&
                     cs->current != cs->memory_flush_end) {
-            hk_cdm_note_alias_site_flags(cmd, cs, HK_ALIAS_SITE_RO_SHADOW);
+            hk_cdm_note_alias_site_flags(
+               cmd, cs,
+               cs->may_write_ro_shadow_buf ? HK_ALIAS_SITE_RO_SHADOW : 0);
          }
 
          /* Where the kernel lets another queue's kick wait for this stream's
@@ -16252,7 +16269,8 @@ hk_g18_emit_indirect_launch(
    const bool flush_mem =
       hk_cmd_alias_scope(cmd) || cmd->state.sparse_ro_xfer_write ||
       sparse_xfer_dst || hk_cdm_opt_img_alias_active(dev) ||
-      (dev->host_alias.dynamic && p_atomic_read(&dev->ro_shadow_live) != 0);
+      (dev->host_alias.dynamic &&
+       p_atomic_read(&dev->ro_shadow_writable_live) != 0);
    uint8_t terminate[AGX3_CDM_STREAM_TERMINATE_SIZE];
    if (!agx3_g17g_native_compute_dispatch_append_ex(launch, &dummy_3d, 5,
                                                     flush_mem, &tmpl_sink) ||
@@ -16517,6 +16535,10 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       }
       const bool will_seal = cs->stats.cmds + 1 >= HK_AGX3D_BATCH_LAUNCHES;
       const bool opt_img_writes = hk_cs_has_opt_img_alias_writes(cmd, cs);
+      const bool launch_ro_shadow_buf =
+         hk_libagx_may_write_ro_shadow_buf(cmd, idx);
+      const bool ro_shadow_buf_writes =
+         cs->may_write_ro_shadow_buf || launch_ro_shadow_buf;
       const bool sparse_xfer_dst = cs->has_unflushed_sparse_xfer_dst ||
                                    cmd->sync.xfer_dst.sparse_unmapped_dst ||
                                    cmd->state.sparse_xfer_dst_recording;
@@ -16524,8 +16546,8 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
          hk_cmd_alias_scope(cmd) || cmd->state.sparse_ro_xfer_write ||
          (will_seal && sparse_xfer_dst) ||
          (will_seal && hk_cdm_opt_img_alias_active(dev) && opt_img_writes) ||
-         (will_seal && dev->host_alias.dynamic &&
-          p_atomic_read(&dev->ro_shadow_live) != 0) ||
+         (will_seal && dev->host_alias.dynamic && ro_shadow_buf_writes &&
+          p_atomic_read(&dev->ro_shadow_writable_live) != 0) ||
          (will_seal && cs->pending_gfx_visibility_alias) ||
          (will_seal && hk_cdm_visible_completion(dev) &&
           ((overlap && cs == cmd->current_cs.pre_gfx &&
@@ -16575,15 +16597,18 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       }
       if (flush_mem) {
          cs->has_unflushed_sparse_xfer_dst = false;
+         cs->may_write_ro_shadow_buf = false;
          if (will_seal && sparse_xfer_dst)
             cs->sparse_xfer_dst_end_flush = true;
+      } else if (launch_ro_shadow_buf) {
+         cs->may_write_ro_shadow_buf = true;
       }
       hk_g18_merge_compute_resources(&cs->g18_compute_resources, &prog_res);
       if (will_seal) {
          if (!flush_mem && dev->host_alias.dynamic) {
             hk_cdm_note_alias_site_word(
                cmd, cs, (uint32_t *)(after_launch - AGX3_CDM_BARRIER_SIZE),
-               HK_ALIAS_SITE_RO_SHADOW |
+               (ro_shadow_buf_writes ? HK_ALIAS_SITE_RO_SHADOW : 0) |
                   (opt_img_writes ? HK_ALIAS_SITE_OPT_IMG : 0));
          }
          uint8_t terminate[AGX3_CDM_STREAM_TERMINATE_SIZE];

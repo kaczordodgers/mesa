@@ -884,8 +884,11 @@ hk_DestroyBuffer(VkDevice device, VkBuffer _buffer,
 
    if (buffer->va) {
       agx_va_free(&dev->dev, buffer->va, true);
-      if (buffer->ro_shadow_scoped)
+      if (buffer->ro_shadow_scoped) {
+         if (buffer->ro_shadow_writable)
+            hk_device_ro_shadow_writable_put(dev);
          hk_device_ro_shadow_put(dev);
+      }
       if (buffer->sparse_alias_tracked) {
          hk_sparse_va_table_fini(dev, &buffer->sparse_va_table);
          p_atomic_dec(&dev->sparse_alias.active_objects);
@@ -1455,10 +1458,19 @@ hk_buffer_ensure_ro_shadow_locked(struct hk_device *dev,
        * (index / indirect args) and keep per-page sparse VA-alias tracking
        * active so dev->alias_live stays 0 until a real multi-VA binding
        * occurs. Publish ro_shadow_scoped before ro_shadow_active so
-       * concurrent shader/descriptor readers stay on the primary VA. */
+       * concurrent shader/descriptor readers stay on the primary VA.
+       * Buffers limited to read-only / TRANSFER_DST usages already self-flush
+       * every transfer write via has_unflushed_sparse_xfer_dst and do not
+       * raise ro_shadow_writable_live or patch unrelated command buffers. */
+      const bool writable =
+         hk_buffer_ro_shadow_requires_write_tracking(dev, buffer);
       __atomic_store_n(&buffer->ro_shadow_scoped, true, __ATOMIC_RELEASE);
-      if (hk_device_ro_shadow_add(dev) && ro_shadow_began)
-         *ro_shadow_began = true;
+      hk_device_ro_shadow_add(dev);
+      if (writable) {
+         buffer->ro_shadow_writable = true;
+         if (hk_device_ro_shadow_writable_add(dev) && ro_shadow_began)
+            *ro_shadow_began = true;
+      }
       __atomic_store_n(&buffer->ro_shadow_active, true, __ATOMIC_RELEASE);
    } else {
       /* Raise HK_ALIAS_CAUSE_SPARSE before tearing down per-page tracking so

@@ -318,6 +318,18 @@ hk_descriptor_set_note_alias_fd_buffer(struct hk_descriptor_set *set,
 }
 
 static inline void
+hk_descriptor_set_note_sparse_writable_buffer(struct hk_descriptor_set *set,
+                                              const struct hk_buffer *buffer)
+{
+   if (likely(!buffer ||
+              !(buffer->vk.create_flags &
+                VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT)))
+      return;
+   __atomic_store_n(&set->has_sparse_residency_writable_buf, true,
+                    __ATOMIC_RELEASE);
+}
+
+static inline void
 hk_descriptor_set_note_alias_fd_image(struct hk_descriptor_set *set,
                                       const struct vk_image *vk_img)
 {
@@ -1542,6 +1554,8 @@ write_buffer_desc(struct hk_descriptor_set *set,
    if (info->buffer != VK_NULL_HANDLE) {
       VK_FROM_HANDLE(hk_buffer, buf, info->buffer);
       hk_descriptor_set_note_alias_fd_buffer(set, buf);
+      if (!read_only)
+         hk_descriptor_set_note_sparse_writable_buffer(set, buf);
    }
    const struct hk_storage_buffer_address desc =
       get_storage_buffer_address(info, read_only, false);
@@ -1630,6 +1644,8 @@ write_buffer_desc_array(struct hk_descriptor_set *set, const void *data,
       if (info && info->buffer != VK_NULL_HANDLE) {
          VK_FROM_HANDLE(hk_buffer, buf, info->buffer);
          hk_descriptor_set_note_alias_fd_buffer(set, buf);
+         if (!read_only)
+            hk_descriptor_set_note_sparse_writable_buffer(set, buf);
       }
       const struct hk_storage_buffer_address desc =
          get_storage_buffer_address(info, read_only, false);
@@ -1670,6 +1686,8 @@ write_dynamic_buffer_desc_array(struct hk_descriptor_set *set, const void *data,
       if (info && info->buffer != VK_NULL_HANDLE) {
          VK_FROM_HANDLE(hk_buffer, buf, info->buffer);
          hk_descriptor_set_note_alias_fd_buffer(set, buf);
+         if (!read_only)
+            hk_descriptor_set_note_sparse_writable_buffer(set, buf);
       }
       const struct hk_storage_buffer_address desc =
          get_storage_buffer_address(info, read_only, true);
@@ -1838,10 +1856,13 @@ write_buffer_view_desc_array(struct hk_descriptor_set *set, const void *data,
 
       if (view) {
          saw_non_null = true;
-         if (storage && view->vk.buffer)
-            hk_cover_buffer_write_range(
-               container_of(view->vk.buffer, struct hk_buffer, vk),
-               view->vk.offset, view->vk.range, HK_COVER_WRITE_STORAGE);
+         if (storage && view->vk.buffer) {
+            const struct hk_buffer *buf =
+               container_of(view->vk.buffer, struct hk_buffer, vk);
+            hk_cover_buffer_write_range(buf, view->vk.offset, view->vk.range,
+                                        HK_COVER_WRITE_STORAGE);
+            hk_descriptor_set_note_sparse_writable_buffer(set, buf);
+         }
          hk_descriptor_set_note_alias_fd_buffer_view(set, view);
          if (unlikely(view->buffer_metadata.rgb32 >=
                       AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R8))
@@ -2280,6 +2301,11 @@ hk_copy_descriptor_sets(struct hk_device *dev, uint32_t descriptorCopyCount,
                hk_device_promote_scoped_alias_fd(
                   (struct hk_device *)dst->base.device);
             }
+         }
+         if (unlikely(__atomic_load_n(&src->has_sparse_residency_writable_buf,
+                                      __ATOMIC_ACQUIRE))) {
+            __atomic_store_n(&dst->has_sparse_residency_writable_buf, true,
+                             __ATOMIC_RELEASE);
          }
          if (unlikely(__atomic_load_n(&src->has_minmax_sampler,
                                       __ATOMIC_ACQUIRE))) {
@@ -2915,6 +2941,7 @@ hk_push_descriptor_set_begin(struct hk_push_descriptor_set *push_set,
    }
    if (hash_changed) {
       push_set->has_alias_fd = false;
+      push_set->has_sparse_residency_writable_buf = false;
       memcpy(push_set->layout_hash, layout->vk.blake3,
              sizeof(push_set->layout_hash));
       push_set->immutable_samplers_hash = layout->immutable_samplers_hash;
@@ -2963,6 +2990,8 @@ hk_push_descriptor_set_begin(struct hk_push_descriptor_set *push_set,
       .cs_img_unsafe = push_set->cs_img_unsafe,
       .cs_storage_img_unsafe = push_set->cs_storage_img_unsafe,
       .has_alias_fd = push_set->has_alias_fd,
+      .has_sparse_residency_writable_buf =
+         push_set->has_sparse_residency_writable_buf,
       .has_minmax_sampler = push_set->has_minmax_sampler,
       .border_sampler_flags = push_set->border_sampler_flags,
    };
@@ -3046,6 +3075,8 @@ hk_push_descriptor_set_commit(struct hk_push_descriptor_set *push_set,
    push_set->cs_img_unsafe |= set->cs_img_unsafe;
    push_set->cs_storage_img_unsafe |= set->cs_storage_img_unsafe;
    push_set->has_alias_fd |= set->has_alias_fd;
+   push_set->has_sparse_residency_writable_buf |=
+      set->has_sparse_residency_writable_buf;
    push_set->has_minmax_sampler |= set->has_minmax_sampler;
    push_set->border_sampler_flags |= set->border_sampler_flags;
    /* set->vs_img_alias_state was seeded from push_set->vs_img_alias_state in

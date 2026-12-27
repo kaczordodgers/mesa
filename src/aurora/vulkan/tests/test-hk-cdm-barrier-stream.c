@@ -15295,20 +15295,24 @@ test_agx3_buffer_only_with_images_and_all_gfx_weak(void)
 
 /* Scoped lazy RO-shadow isolation:
  * - Merging a CDM stream whose successor sets reads_ro_shadow emits a
- *   memory-scoped flush between them on G17S even with alias_live == 0, and
- *   refuses the merge on G18G.
+ *   memory-scoped flush between them on G17S when the producer wrote a
+ *   potential RO-shadow buffer (may_write_ro_shadow_buf) or sparse transfer
+ *   dest (has_unflushed_sparse_xfer_dst), skips it when the producer did
+ *   neither, and refuses the merge on G18G.
  * - hk_cdm_note_alias_site_flags(HK_ALIAS_SITE_RO_SHADOW) tags selective sites
  *   that hk_submit_patch_ro_shadow_sites() upgrades without touching ordinary
  *   mid-stream compute barrier sites.
- * - hk_render_stores_barrier() tracks ro_shadow_live independently. */
+ * - hk_render_stores_barrier() tracks ro_shadow_writable_live and
+ *   opt_img_alias_live independently and scopes by HK_RENDER_STORES_BUF / IMG. */
 static void
 test_ro_shadow_merge_and_selective_sites(void)
 {
    struct fixture f;
    uint8_t buf_a[0x1000], buf_b[0x1000];
 
-   /* 1. G17S merge: cs->reads_ro_shadow forces memory-scoped flush between
-    *    last and cs even when alias_live == 0 and dep_on_last == false. */
+   /* 1a. G17S merge: unrelated producer (!may_write_ro_shadow_buf &&
+    *     !has_unflushed_sparse_xfer_dst) before reads_ro_shadow merges WITHOUT
+    *     forcing FLUSH_MEMORY when alias_live == 0 and dep_on_last == false. */
    alias_copy_fixture_init(&f, AGX_CHIP_G17S, 17, 4, 0);
    list_inithead(&f.cmd.control_streams);
    struct hk_cs *s1 = alloc_g18g_cdm_cs(&f.cmd, buf_a, sizeof(buf_a), 64, 1);
@@ -15322,6 +15326,47 @@ test_ro_shadow_merge_and_selective_sites(void)
    struct hk_cs *merged =
       list_first_entry(&f.cmd.control_streams, struct hk_cs, node);
    assert(merged->reads_ro_shadow);
+   assert(agx3_cmdstream_load_le32((uint8_t *)merged->start + 64 -
+                                   AGX3_CDM_BARRIER_SIZE) != mem_word);
+   destroy_all_control_streams(&f.cmd);
+   alias_copy_fixture_fini(&f);
+
+   /* 1b. G17S merge: producer with may_write_ro_shadow_buf == true before
+    *     cs->reads_ro_shadow forces memory-scoped flush between last and cs
+    *     even when alias_live == 0 and dep_on_last == false. */
+   alias_copy_fixture_init(&f, AGX_CHIP_G17S, 17, 4, 0);
+   list_inithead(&f.cmd.control_streams);
+   s1 = alloc_g18g_cdm_cs(&f.cmd, buf_a, sizeof(buf_a), 64, 1);
+   s2 = alloc_g18g_cdm_cs(&f.cmd, buf_b, sizeof(buf_b), 64, 1);
+   s1->strong_flush_end = s1->current;
+   s1->memory_flush_end = NULL;
+   s1->may_write_ro_shadow_buf = true;
+   s2->reads_ro_shadow = true;
+   hk_cmd_buffer_merge_control_streams(&f.cmd);
+   assert(list_length(&f.cmd.control_streams) == 1);
+   merged = list_first_entry(&f.cmd.control_streams, struct hk_cs, node);
+   assert(merged->reads_ro_shadow);
+   assert(!merged->may_write_ro_shadow_buf);
+   assert(agx3_cmdstream_load_le32((uint8_t *)merged->start + 64 -
+                                   AGX3_CDM_BARRIER_SIZE) == mem_word);
+   destroy_all_control_streams(&f.cmd);
+   alias_copy_fixture_fini(&f);
+
+   /* 1c. G17S merge: producer with has_unflushed_sparse_xfer_dst == true
+    *     before cs->reads_ro_shadow also forces memory-scoped flush. */
+   alias_copy_fixture_init(&f, AGX_CHIP_G17S, 17, 4, 0);
+   list_inithead(&f.cmd.control_streams);
+   s1 = alloc_g18g_cdm_cs(&f.cmd, buf_a, sizeof(buf_a), 64, 1);
+   s2 = alloc_g18g_cdm_cs(&f.cmd, buf_b, sizeof(buf_b), 64, 1);
+   s1->strong_flush_end = s1->current;
+   s1->memory_flush_end = NULL;
+   s1->has_unflushed_sparse_xfer_dst = true;
+   s2->reads_ro_shadow = true;
+   hk_cmd_buffer_merge_control_streams(&f.cmd);
+   assert(list_length(&f.cmd.control_streams) == 1);
+   merged = list_first_entry(&f.cmd.control_streams, struct hk_cs, node);
+   assert(merged->reads_ro_shadow);
+   assert(!merged->has_unflushed_sparse_xfer_dst);
    assert(agx3_cmdstream_load_le32((uint8_t *)merged->start + 64 -
                                    AGX3_CDM_BARRIER_SIZE) == mem_word);
    destroy_all_control_streams(&f.cmd);
@@ -15341,8 +15386,8 @@ test_ro_shadow_merge_and_selective_sites(void)
 
    /* 3. Selective patching via hk_cdm_note_alias_site_flags() and
     *    hk_submit_patch_ro_shadow_sites(): only HK_ALIAS_SITE_RO_SHADOW sites
-    *    are upgraded when ro_shadow_live > 0; ordinary mid-stream sites stay
-    *    weak until alias_live > 0. */
+    *    are upgraded when ro_shadow_writable_live > 0; ordinary mid-stream
+    *    sites stay weak until alias_live > 0. */
    alias_copy_fixture_init(&f, AGX_CHIP_G17S, 17, 4, 0);
    emit_native_launch(&f);
    uint32_t *mid_word = (uint32_t *)f.cs.current - 1;
@@ -15368,7 +15413,10 @@ test_ro_shadow_merge_and_selective_sites(void)
    assert(*mid_word == f.dev.host_alias.flush_word);
    assert(p_atomic_read(&f.cmd.alias_patched) == 1);
 
-   /* 4. hk_render_stores_barrier() tracks ro_shadow_live independently. */
+   /* 4. hk_render_stores_barrier() tracks ro_shadow_writable_live and
+    *    opt_img_alias_live by write class, ignores sparse_ro_img_alias_live
+    *    and transfer-only ro_shadow_live, and fails closed when no class
+    *    bits are set. */
    const VkMemoryBarrier2 rs_bar = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
       .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
@@ -15386,12 +15434,50 @@ test_ro_shadow_merge_and_selective_sites(void)
    hk_render_stores_barrier(&f.cmd, &rs_dep);
    assert(f.cmd.state.render_stores == HK_RENDER_STORES_PENDING);
 
+   /* Transfer-only ro_shadow_live and sparse_ro_img_alias_live alone do NOT
+    * trigger render-store aliasing flushes. */
    p_atomic_set(&f.dev.ro_shadow_live, 1);
+   p_atomic_set(&f.dev.sparse_ro_img_alias_live, 1);
+   hk_render_stores_barrier(&f.cmd, &rs_dep);
+   assert(f.cmd.state.render_stores == HK_RENDER_STORES_PENDING);
+   p_atomic_set(&f.dev.ro_shadow_live, 0);
+   p_atomic_set(&f.dev.sparse_ro_img_alias_live, 0);
+
+   /* Untagged HK_RENDER_STORES_PENDING fails closed on ro_shadow_writable_live. */
+   p_atomic_set(&f.dev.ro_shadow_writable_live, 1);
    hk_render_stores_barrier(&f.cmd, &rs_dep);
    assert(f.cmd.state.render_stores ==
           (HK_RENDER_STORES_PENDING | HK_RENDER_STORES_AVAILABLE));
 
-   p_atomic_set(&f.dev.ro_shadow_live, 0);
+   /* Image-only render stores do NOT flush for ro_shadow_writable_live. */
+   f.cmd.state.render_stores = HK_RENDER_STORES_PENDING | HK_RENDER_STORES_IMG;
+   hk_render_stores_barrier(&f.cmd, &rs_dep);
+   assert(f.cmd.state.render_stores ==
+          (HK_RENDER_STORES_PENDING | HK_RENDER_STORES_IMG));
+
+   /* Buffer render stores DO flush for ro_shadow_writable_live. */
+   f.cmd.state.render_stores = HK_RENDER_STORES_PENDING | HK_RENDER_STORES_BUF;
+   hk_render_stores_barrier(&f.cmd, &rs_dep);
+   assert(f.cmd.state.render_stores ==
+          (HK_RENDER_STORES_PENDING | HK_RENDER_STORES_BUF |
+           HK_RENDER_STORES_AVAILABLE));
+
+   /* Buffer-only render stores do NOT flush for opt_img_alias_live, while
+    * image render stores DO. */
+   p_atomic_set(&f.dev.ro_shadow_writable_live, 0);
+   p_atomic_set(&f.dev.opt_img_alias_live, 1);
+   f.cmd.state.render_stores = HK_RENDER_STORES_PENDING | HK_RENDER_STORES_BUF;
+   hk_render_stores_barrier(&f.cmd, &rs_dep);
+   assert(f.cmd.state.render_stores ==
+          (HK_RENDER_STORES_PENDING | HK_RENDER_STORES_BUF));
+
+   f.cmd.state.render_stores = HK_RENDER_STORES_PENDING | HK_RENDER_STORES_IMG;
+   hk_render_stores_barrier(&f.cmd, &rs_dep);
+   assert(f.cmd.state.render_stores ==
+          (HK_RENDER_STORES_PENDING | HK_RENDER_STORES_IMG |
+           HK_RENDER_STORES_AVAILABLE));
+
+   p_atomic_set(&f.dev.opt_img_alias_live, 0);
    f.cmd.state.render_stores = HK_RENDER_STORES_PENDING;
    hk_render_stores_barrier(&f.cmd, &rs_dep);
    assert(f.cmd.state.render_stores == HK_RENDER_STORES_PENDING);
@@ -15408,11 +15494,12 @@ test_sparse_ro_xfer_write_memory_flush(void)
 {
    struct fixture f;
 
-   /* 1. M5/G17S with alias_live == 0 and ro_shadow_live == 1:
+   /* 1. M5/G17S with alias_live == 0 and sparse_ro_img_alias_live == 1:
     *    hk_cmd_finish_sparse_ro_xfer_write() upgrades the open CDM transfer
     *    stream to FLUSH_MEMORY (0x6000157c) and restores sparse_ro_xfer_write. */
    alias_copy_fixture_init(&f, AGX_CHIP_G17S, 17, 4, 0);
-   p_atomic_set(&f.dev.ro_shadow_live, 1);
+   p_atomic_set(&f.dev.sparse_ro_img_alias_live, 1);
+   assert(p_atomic_read(&f.dev.ro_shadow_writable_live) == 0);
    assert(p_atomic_read(&f.dev.alias_live) == 0);
    assert(!hk_cdm_alias_scope(&f.dev));
 
@@ -15452,7 +15539,8 @@ test_sparse_ro_xfer_write_memory_flush(void)
     *     the sparse RO transfer write must clear both elision markers so a
     *     following overlapping launch cannot rewind and strip FLUSH_MEMORY. */
    alias_copy_fixture_init(&f, AGX_CHIP_G18G, 18, 4, 0);
-   p_atomic_set(&f.dev.ro_shadow_live, 1);
+   p_atomic_set(&f.dev.sparse_ro_img_alias_live, 1);
+   assert(p_atomic_read(&f.dev.ro_shadow_writable_live) == 0);
    assert(p_atomic_read(&f.dev.alias_live) == 0);
    f.cmd.state.sparse_ro_xfer_write = true;
    emit_native_launch(&f);
@@ -17682,6 +17770,329 @@ test_opt_img_alias_scoping_and_selective_sites(void)
    alias_copy_fixture_fini(&f);
 }
 
+/* Per-stream & per-launch RO-shadow buffer write scoping:
+ * - Unrelated compute launches (read-only, optimal-image-only, descriptor-only
+ *   non-sparse SSBO, non-buffer-writing libagx helpers) leave
+ *   cs->may_write_ro_shadow_buf == false so CmdSetEvent2 (all dynamic AGX3
+ *   chips) and G18G EndCommandBuffer do NOT emit FLUSH_MEMORY or tag
+ *   HK_ALIAS_SITE_RO_SHADOW even when dev->ro_shadow_writable_live > 0.
+ * - Actual producer hazards (BDA/physical writes, sparse-residency writable
+ *   descriptor or push sets, UAB sets, descriptor buffers, AS build, ray
+ *   traversal, buffer-writing libagx helpers) set may_write_ro_shadow_buf ==
+ *   true so CmdSetEvent2 and G18G EndCommandBuffer emit FLUSH_MEMORY (when
+ *   ro_shadow_writable_live > 0) or record+patch HK_ALIAS_SITE_RO_SHADOW
+ *   (when ro_shadow_writable_live transitions 0 -> 1 later), while keeping
+ *   untagged full alias_live patch sites intact.
+ * - hk_cs_merge_cdm_until() preserves may_write_ro_shadow_buf across inline
+ *   and linked merges until cleared by a memory-scoped flush. */
+static void
+test_ro_shadow_per_stream_scoping_and_soundness(void)
+{
+   struct fixture f;
+
+   /* 1. hk_compute_launch_may_write_ro_shadow_buf() precision + fail-closed. */
+   alias_copy_fixture_init(&f, AGX_CHIP_G17S, 17, 4, 0);
+   struct hk_shader s = {0};
+   struct hk_api_shader api = {0};
+   struct hk_descriptor_set set0 = {0};
+   struct hk_push_descriptor_set push0 = {0};
+
+   /* 1a. Read-only shader never writes an RO-shadow buffer, even with BDA,
+    *     UAB, descriptor buffers, or sparse sets bound. */
+   s.info.stage = MESA_SHADER_COMPUTE;
+   s.info.writes_external_memory = false;
+   api.cover_no_physical_writes = false;
+   f.cmd.state.cs.descriptors.buffer_active = 1;
+   f.cmd.state.cs.descriptors.uab_sets_mask = 1;
+   f.cmd.state.cs.descriptors.bound_sets_mask = 1;
+   f.cmd.state.cs.descriptors.sets[0] = &set0;
+   set0.has_sparse_residency_writable_buf = true;
+   assert(!hk_compute_launch_may_write_ro_shadow_buf(&f.cmd, &s, &api));
+
+   /* 1b. Optimal-image-only shader never writes a buffer, even with BDA,
+    *     UAB, descriptor buffers, or sparse sets bound. */
+   s.info.writes_external_memory = true;
+   s.info.writes_optimal_images_only = true;
+   assert(!hk_compute_launch_may_write_ro_shadow_buf(&f.cmd, &s, &api));
+
+   /* 1c. Descriptor-only non-sparse SSBO shader stays false when no sparse
+    *     writable buffer, UAB, descriptor buffer, AS build, or RT is active. */
+   s.info.writes_optimal_images_only = false;
+   api.cover_no_physical_writes = true;
+   f.cmd.state.cs.descriptors.buffer_active = 0;
+   f.cmd.state.cs.descriptors.uab_sets_mask = 0;
+   set0.has_sparse_residency_writable_buf = false;
+   f.cmd.state.cs.descriptors.push_active = 1;
+   f.cmd.state.cs.descriptors.push[0] = &push0;
+   push0.has_sparse_residency_writable_buf = false;
+   assert(!hk_compute_launch_may_write_ro_shadow_buf(&f.cmd, &s, &api));
+
+   /* 1d. BDA / physical write (!cover_no_physical_writes or NULL api) fails closed. */
+   api.cover_no_physical_writes = false;
+   assert(hk_compute_launch_may_write_ro_shadow_buf(&f.cmd, &s, &api));
+   assert(hk_compute_launch_may_write_ro_shadow_buf(&f.cmd, &s, NULL));
+   api.cover_no_physical_writes = true;
+
+   /* 1e. Bound descriptor set with sparse-residency writable buffer -> true. */
+   set0.has_sparse_residency_writable_buf = true;
+   assert(hk_compute_launch_may_write_ro_shadow_buf(&f.cmd, &s, &api));
+   set0.has_sparse_residency_writable_buf = false;
+
+   /* 1f. Push descriptor set with sparse-residency writable buffer -> true. */
+   push0.has_sparse_residency_writable_buf = true;
+   assert(hk_compute_launch_may_write_ro_shadow_buf(&f.cmd, &s, &api));
+   push0.has_sparse_residency_writable_buf = false;
+
+   /* 1g. UAB set bound -> fail closed (true). */
+   f.cmd.state.cs.descriptors.uab_sets_mask = 1;
+   assert(hk_compute_launch_may_write_ro_shadow_buf(&f.cmd, &s, &api));
+   f.cmd.state.cs.descriptors.uab_sets_mask = 0;
+
+   /* 1h. Descriptor buffer bound -> fail closed (true). */
+   f.cmd.state.cs.descriptors.buffer_active = 1;
+   assert(hk_compute_launch_may_write_ro_shadow_buf(&f.cmd, &s, &api));
+   f.cmd.state.cs.descriptors.buffer_active = 0;
+
+   /* 1i. AS build recording or ray traversal -> fail closed (true). */
+   f.cmd.state.as_build_recording = true;
+   assert(hk_compute_launch_may_write_ro_shadow_buf(&f.cmd, &s, &api));
+   f.cmd.state.as_build_recording = false;
+   s.b.info.uses_ray_traversal = true;
+   assert(hk_compute_launch_may_write_ro_shadow_buf(&f.cmd, &s, &api));
+   s.b.info.uses_ray_traversal = false;
+
+   /* 1j. Non-compute internal graphics stages fail closed on memory/XFB writes. */
+   s.info.stage = MESA_SHADER_VERTEX;
+   s.info.writes_external_memory = false;
+   f.cmd.state.gfx.xfb_enabled = false;
+   assert(!hk_compute_launch_may_write_ro_shadow_buf(&f.cmd, &s, &api));
+   f.cmd.state.gfx.xfb_enabled = true;
+   assert(hk_compute_launch_may_write_ro_shadow_buf(&f.cmd, &s, &api));
+   f.cmd.state.gfx.xfb_enabled = false;
+   s.info.writes_external_memory = true;
+   assert(hk_compute_launch_may_write_ro_shadow_buf(&f.cmd, &s, &api));
+   s.info.stage = MESA_SHADER_COMPUTE;
+
+   /* 1k. hk_libagx_may_write_ro_shadow_buf() precision + fail-closed. */
+   assert(!hk_libagx_may_write_ro_shadow_buf(&f.cmd, LIBAGX_RESET_QUERY_0));
+   assert(!hk_libagx_may_write_ro_shadow_buf(&f.cmd, LIBAGX_BUILD_INDIRECT_VDM));
+   assert(!hk_libagx_may_write_ro_shadow_buf(&f.cmd, LIBAGX_G18_NOOP));
+   assert(!hk_libagx_may_write_ro_shadow_buf(&f.cmd, LIBAGX_DGC_SELECT_ACTIONS));
+   assert(hk_libagx_may_write_ro_shadow_buf(&f.cmd, LIBAGX_COPY_XFB_COUNTERS));
+   assert(hk_libagx_may_write_ro_shadow_buf(&f.cmd, LIBAGX_AGX3_AS_COPY));
+   assert(hk_libagx_may_write_ro_shadow_buf(&f.cmd,
+                                            LIBAGX_TRACE_RAYS_SELECT_LAUNCH));
+   assert(hk_libagx_may_write_ro_shadow_buf(&f.cmd, LIBAGX_GEN1_AS_COPY));
+   f.cmd.state.as_build_recording = true;
+   assert(hk_libagx_may_write_ro_shadow_buf(&f.cmd, LIBAGX_BUILD_INDIRECT_VDM));
+   f.cmd.state.as_build_recording = false;
+   alias_copy_fixture_fini(&f);
+
+   /* 2. hk_CmdSetEvent2 across ALL dynamic AGX3 chips (M5, G17P, G16G, G18G):
+    *    - With ro_shadow_writable_live == 1: non-buffer-writing streams skip
+    *      FLUSH_MEMORY and omit HK_ALIAS_SITE_RO_SHADOW (while preserving an
+    *      untagged alias_live patch site); buffer-writing streams emit
+    *      FLUSH_MEMORY and clear may_write_ro_shadow_buf.
+    *    - With ro_shadow_writable_live == 0: buffer-writing streams tag
+    *      HK_ALIAS_SITE_RO_SHADOW (upgraded by hk_submit_patch_ro_shadow_sites);
+    *      non-buffer-writing streams leave has_ro_shadow_sites == false so
+    *      hk_submit_patch_ro_shadow_sites leaves them weak, while full
+    *      hk_submit_patch_alias_sites still upgrades them. */
+   const struct {
+      enum agx_chip chip;
+      unsigned gen;
+   } chips[] = {
+      {AGX_CHIP_G17S, 17},
+      {AGX_CHIP_G17P, 17},
+      {AGX_CHIP_G16G, 16},
+      {AGX_CHIP_G18G, 18},
+   };
+   const VkMemoryBarrier2 ev_bar = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+   };
+   const VkDependencyInfo ev_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &ev_bar,
+   };
+   static uint8_t ev_stream_buf[0x8000];
+   for (unsigned ci = 0; ci < ARRAY_SIZE(chips); ++ci) {
+      /* 2a. ro_shadow_writable_live == 1, may_write_ro_shadow_buf == false */
+      alias_copy_fixture_init(&f, chips[ci].chip, chips[ci].gen, 4, 0);
+      p_atomic_set(&f.dev.ro_shadow_writable_live, 1);
+      f.dev.host_alias.flush_word = memory_flush_record(&f);
+      struct hk_event ev = {.addr = 0x100000};
+      vk_object_base_init(&f.dev.vk, &ev.base, VK_OBJECT_TYPE_EVENT);
+      f.cmd.uploader.streams.map = ev_stream_buf;
+      f.cmd.uploader.streams.base = UINT64_C(0x200000);
+      f.cmd.uploader.streams.capacity = sizeof(ev_stream_buf);
+      emit_native_launch(&f);
+      uint32_t *ev_word = (uint32_t *)f.cs.current - 1;
+      assert(!f.cs.may_write_ro_shadow_buf);
+      f.cmd.vk.record_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+      hk_CmdSetEvent2(hk_cmd_buffer_to_handle(&f.cmd),
+                      hk_event_to_handle(&ev), &ev_dep);
+      f.cmd.vk.record_result = VK_SUCCESS;
+      assert(f.cs.memory_flush_end != f.cs.current);
+      assert(!f.cmd.has_ro_shadow_sites);
+      assert(f.cs.alias_sites == 1);
+      struct vk_command_buffer *ev_cmds[] = {&f.cmd.vk};
+      hk_submit_patch_ro_shadow_sites(&f.dev, ev_cmds, 1);
+      assert(*ev_word != f.dev.host_alias.flush_word);
+      /* Full alias_live escalation still patches the site. */
+      hk_submit_patch_alias_sites(&f.dev, ev_cmds, 1);
+      assert(*ev_word == f.dev.host_alias.flush_word);
+      list_del(&f.cs.node);
+      destroy_all_control_streams(&f.cmd);
+      alias_copy_fixture_fini(&f);
+
+      /* 2b. ro_shadow_writable_live == 1, may_write_ro_shadow_buf == true */
+      alias_copy_fixture_init(&f, chips[ci].chip, chips[ci].gen, 4, 0);
+      p_atomic_set(&f.dev.ro_shadow_writable_live, 1);
+      f.dev.host_alias.flush_word = memory_flush_record(&f);
+      vk_object_base_init(&f.dev.vk, &ev.base, VK_OBJECT_TYPE_EVENT);
+      f.cmd.uploader.streams.map = ev_stream_buf;
+      f.cmd.uploader.streams.base = UINT64_C(0x200000);
+      f.cmd.uploader.streams.capacity = sizeof(ev_stream_buf);
+      emit_native_launch(&f);
+      f.cs.may_write_ro_shadow_buf = true;
+      f.cmd.vk.record_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+      hk_CmdSetEvent2(hk_cmd_buffer_to_handle(&f.cmd),
+                      hk_event_to_handle(&ev), &ev_dep);
+      f.cmd.vk.record_result = VK_SUCCESS;
+      assert(f.cs.memory_flush_end == f.cs.current);
+      assert(!f.cs.may_write_ro_shadow_buf);
+      assert(agx3_cmdstream_load_le32((uint8_t *)f.cs.current -
+                                      AGX3_CDM_BARRIER_SIZE) ==
+             f.dev.host_alias.flush_word);
+      list_del(&f.cs.node);
+      destroy_all_control_streams(&f.cmd);
+      alias_copy_fixture_fini(&f);
+
+      /* 2c. ro_shadow_writable_live == 0, may_write_ro_shadow_buf == true ->
+       *     records HK_ALIAS_SITE_RO_SHADOW and patches when
+       *     hk_submit_patch_ro_shadow_sites() runs. */
+      alias_copy_fixture_init(&f, chips[ci].chip, chips[ci].gen, 4, 0);
+      f.dev.host_alias.flush_word = memory_flush_record(&f);
+      vk_object_base_init(&f.dev.vk, &ev.base, VK_OBJECT_TYPE_EVENT);
+      f.cmd.uploader.streams.map = ev_stream_buf;
+      f.cmd.uploader.streams.base = UINT64_C(0x200000);
+      f.cmd.uploader.streams.capacity = sizeof(ev_stream_buf);
+      emit_native_launch(&f);
+      ev_word = (uint32_t *)f.cs.current - 1;
+      f.cs.may_write_ro_shadow_buf = true;
+      f.cmd.vk.record_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+      hk_CmdSetEvent2(hk_cmd_buffer_to_handle(&f.cmd),
+                      hk_event_to_handle(&ev), &ev_dep);
+      f.cmd.vk.record_result = VK_SUCCESS;
+      assert(f.cs.memory_flush_end != f.cs.current);
+      assert(f.cmd.has_ro_shadow_sites);
+      ev_cmds[0] = &f.cmd.vk;
+      hk_submit_patch_ro_shadow_sites(&f.dev, ev_cmds, 1);
+      assert(*ev_word == f.dev.host_alias.flush_word);
+      list_del(&f.cs.node);
+      destroy_all_control_streams(&f.cmd);
+      alias_copy_fixture_fini(&f);
+   }
+
+   /* 3. hk_EndCommandBuffer on G18G:
+    *    - With ro_shadow_writable_live == 1 and may_write_ro_shadow_buf ==
+    *      false: stream ends WITHOUT FLUSH_MEMORY and WITHOUT
+    *      HK_ALIAS_SITE_RO_SHADOW!
+    *    - With ro_shadow_writable_live == 1 and may_write_ro_shadow_buf ==
+    *      true: stream ends WITH FLUSH_MEMORY!
+    *    - With ro_shadow_writable_live == 0 and may_write_ro_shadow_buf ==
+    *      true: records HK_ALIAS_SITE_RO_SHADOW and late-patches to
+    *      FLUSH_MEMORY! */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      alias_copy_fixture_init(&f, AGX_CHIP_G18G, 18, 4, 0);
+      f.dev.host_alias.flush_word = memory_flush_record(&f);
+      simple_mtx_init(&f.dev.host_alias.cmd_lock, mtx_plain);
+      u_rwlock_init(&f.dev.host_alias.patch_lock);
+      list_inithead(&f.dev.host_alias.cmd_buffers);
+      list_inithead(&f.cmd.alias_link);
+      list_inithead(&f.cmd.uploader.main.bos);
+      list_inithead(&f.cmd.uploader.usc.bos);
+      list_inithead(&f.cmd.uploader.root.bos);
+      list_inithead(&f.cmd.vdm_allocations);
+      list_inithead(&f.cmd.control_streams);
+      list_addtail(&f.cs.node, &f.cmd.control_streams);
+      f.cmd.vk.state = MESA_VK_COMMAND_BUFFER_STATE_RECORDING;
+      p_atomic_set(&f.dev.ro_shadow_writable_live, mode == 2 ? 0 : 1);
+
+      emit_native_launch(&f);
+      f.cs.strong_flush_end = f.cs.current;
+      f.cs.memory_flush_end = NULL;
+      uint32_t *tail_word = (uint32_t *)f.cs.current - 1;
+      f.cs.may_write_ro_shadow_buf = (mode != 0);
+
+      assert(hk_EndCommandBuffer(hk_cmd_buffer_to_handle(&f.cmd)) ==
+             VK_SUCCESS);
+      if (mode == 0) {
+         assert(!f.cs.ends_with_memory_flush);
+         assert(*tail_word != f.dev.host_alias.flush_word);
+         assert(!f.cmd.has_ro_shadow_sites);
+         assert(f.cmd.alias_sites.size > 0);
+         struct vk_command_buffer *g18_cmds[] = {&f.cmd.vk};
+         hk_submit_patch_ro_shadow_sites(&f.dev, g18_cmds, 1);
+         assert(*tail_word != f.dev.host_alias.flush_word);
+         hk_cmd_buffer_patch_alias_sites(&f.cmd);
+         assert(*tail_word == f.dev.host_alias.flush_word);
+      } else if (mode == 1) {
+         assert(f.cs.ends_with_memory_flush);
+         assert(*tail_word == f.dev.host_alias.flush_word);
+      } else {
+         assert(!f.cs.ends_with_memory_flush);
+         assert(*tail_word != f.dev.host_alias.flush_word);
+         assert(f.cmd.has_ro_shadow_sites);
+         struct vk_command_buffer *g18_cmds[] = {&f.cmd.vk};
+         hk_submit_patch_ro_shadow_sites(&f.dev, g18_cmds, 1);
+         assert(*tail_word == f.dev.host_alias.flush_word);
+      }
+      if (p_atomic_read(&f.cmd.alias_registered)) {
+         list_del(&f.cmd.alias_link);
+         p_atomic_set(&f.cmd.alias_registered, 0);
+      }
+      list_del(&f.cs.node);
+      u_rwlock_destroy(&f.dev.host_alias.patch_lock);
+      simple_mtx_destroy(&f.dev.host_alias.cmd_lock);
+      alias_copy_fixture_fini(&f);
+   }
+
+   /* 4. hk_cs_merge_cdm_until() preserves may_write_ro_shadow_buf across
+    *    merged streams unless the merged tail ends in a memory flush. */
+   {
+      uint8_t buf_a[0x1000], buf_b[0x1000];
+      alias_copy_fixture_init(&f, AGX_CHIP_G17S, 17, 4, 0);
+      list_inithead(&f.cmd.control_streams);
+      struct hk_cs *a = alloc_g18g_cdm_cs(&f.cmd, buf_a, sizeof(buf_a), 64, 1);
+      struct hk_cs *b = alloc_g18g_cdm_cs(&f.cmd, buf_b, sizeof(buf_b), 64, 1);
+      a->may_write_ro_shadow_buf = true;
+      b->may_write_ro_shadow_buf = false;
+      b->memory_flush_end = NULL;
+      hk_cs_merge_cdm_until(a, b, b->current);
+      assert(a->may_write_ro_shadow_buf);
+      destroy_all_control_streams(&f.cmd);
+      alias_copy_fixture_fini(&f);
+
+      alias_copy_fixture_init(&f, AGX_CHIP_G17S, 17, 4, 0);
+      list_inithead(&f.cmd.control_streams);
+      a = alloc_g18g_cdm_cs(&f.cmd, buf_a, sizeof(buf_a), 64, 1);
+      b = alloc_g18g_cdm_cs(&f.cmd, buf_b, sizeof(buf_b), 64, 1);
+      a->may_write_ro_shadow_buf = true;
+      b->may_write_ro_shadow_buf = false;
+      b->memory_flush_end = b->current;
+      hk_cs_merge_cdm_until(a, b, b->current);
+      assert(!a->may_write_ro_shadow_buf);
+      destroy_all_control_streams(&f.cmd);
+      alias_copy_fixture_fini(&f);
+   }
+}
+
 int
 main(void)
 {
@@ -17770,6 +18181,7 @@ main(void)
    test_agx3_buffer_only_with_images_and_all_gfx_weak();
    test_agx2_va_alias_cdm_barrier_upgrade();
    test_ro_shadow_merge_and_selective_sites();
+   test_ro_shadow_per_stream_scoping_and_soundness();
    test_sparse_ro_xfer_write_memory_flush();
    test_agx3_optimal_image_interleaved_buffer_xfer_and_flush_space();
    test_agx3_linear_image_buffer_subrange_alias();

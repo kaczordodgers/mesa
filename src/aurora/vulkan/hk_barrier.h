@@ -363,6 +363,12 @@ enum hk_render_stores {
    /* A dependency made them available: its first scope holds the writes of a
     * graphics shader stage. */
    HK_RENDER_STORES_AVAILABLE = 1u << 1,
+   /* At least one pending store may write buffer/XFB/BDA memory (relevant to
+    * ro_shadow_writable_live). */
+   HK_RENDER_STORES_BUF = 1u << 2,
+   /* At least one pending store may write VkImage storage memory (relevant to
+    * opt_img_alias_live). */
+   HK_RENDER_STORES_IMG = 1u << 3,
 };
 
 /* Record a dependency after such stores. True if later GPU work may now use
