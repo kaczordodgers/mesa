@@ -17873,16 +17873,35 @@ test_ro_shadow_per_stream_scoping_and_soundness(void)
    assert(hk_compute_launch_may_write_ro_shadow_buf(&f.cmd, &s, &api));
    s.info.stage = MESA_SHADER_COMPUTE;
 
-   /* 1k. hk_libagx_may_write_ro_shadow_buf() precision + fail-closed. */
+   /* 1k. hk_libagx_may_write_ro_shadow_buf() allowlist + fail-closed default. */
    assert(!hk_libagx_may_write_ro_shadow_buf(&f.cmd, LIBAGX_RESET_QUERY_0));
    assert(!hk_libagx_may_write_ro_shadow_buf(&f.cmd, LIBAGX_BUILD_INDIRECT_VDM));
    assert(!hk_libagx_may_write_ro_shadow_buf(&f.cmd, LIBAGX_G18_NOOP));
    assert(!hk_libagx_may_write_ro_shadow_buf(&f.cmd, LIBAGX_DGC_SELECT_ACTIONS));
+   assert(!hk_libagx_may_write_ro_shadow_buf(&f.cmd, LIBAGX_BUILD_DGC_VDM_BATCH));
+   assert(!hk_libagx_may_write_ro_shadow_buf(&f.cmd, LIBAGX_FAST_CLEAR_0));
+   assert(!hk_libagx_may_write_ro_shadow_buf(&f.cmd, LIBAGX_COPY_IMAGE_0));
+   assert(!hk_libagx_may_write_ro_shadow_buf(&f.cmd, LIBAGX_AGX3_DECOMPRESS_0));
+   assert(!hk_libagx_may_write_ro_shadow_buf(&f.cmd, LIBAGX_COPY_TIMESTAMPS));
    assert(hk_libagx_may_write_ro_shadow_buf(&f.cmd, LIBAGX_COPY_XFB_COUNTERS));
    assert(hk_libagx_may_write_ro_shadow_buf(&f.cmd, LIBAGX_AGX3_AS_COPY));
    assert(hk_libagx_may_write_ro_shadow_buf(&f.cmd,
                                             LIBAGX_TRACE_RAYS_SELECT_LAUNCH));
    assert(hk_libagx_may_write_ro_shadow_buf(&f.cmd, LIBAGX_GEN1_AS_COPY));
+   /* Unknown / future helpers must fail closed to true. */
+   assert(hk_libagx_may_write_ro_shadow_buf(&f.cmd, LIBAGX_HELPER));
+   assert(hk_libagx_may_write_ro_shadow_buf(&f.cmd, LIBAGX_NUM_PROGRAMS));
+   assert(hk_libagx_may_write_ro_shadow_buf(&f.cmd, (enum libagx_program)9999));
+   /* Self-flushing transfer/query-copy/write helpers return false only on
+    * soft-fault chips (agx_sparse_unmapped_alias), failing closed otherwise. */
+   f.dev.dev.params.features &= ~DRM_ASAHI_FEATURE_SOFT_FAULTS;
+   assert(hk_libagx_may_write_ro_shadow_buf(&f.cmd, LIBAGX_COPY_UINT4));
+   assert(hk_libagx_may_write_ro_shadow_buf(&f.cmd, LIBAGX_COPY_QUERY_0));
+   assert(hk_libagx_may_write_ro_shadow_buf(&f.cmd, LIBAGX_WRITE_U32S));
+   f.dev.dev.params.features |= DRM_ASAHI_FEATURE_SOFT_FAULTS;
+   assert(!hk_libagx_may_write_ro_shadow_buf(&f.cmd, LIBAGX_COPY_UINT4));
+   assert(!hk_libagx_may_write_ro_shadow_buf(&f.cmd, LIBAGX_COPY_QUERY_0));
+   assert(!hk_libagx_may_write_ro_shadow_buf(&f.cmd, LIBAGX_WRITE_U32S));
    f.cmd.state.as_build_recording = true;
    assert(hk_libagx_may_write_ro_shadow_buf(&f.cmd, LIBAGX_BUILD_INDIRECT_VDM));
    f.cmd.state.as_build_recording = false;

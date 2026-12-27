@@ -383,6 +383,11 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
        hk_rt_pipeline_writes_images_for_cdm(cmd, pipeline)) {
       hk_cdm_note_image_write(cmd, cs, true);
    }
+   /* Likewise, the select launch's strong tail on G15 (or a deferred
+    * memory-scoped flush before the link on M5) clears may_write_ro_shadow_buf
+    * before the returning Stream Link runs the raygen kernel; restore it so
+    * later indirect-dispatch prep, events, and stream tails flush it. */
+   cs->may_write_ro_shadow_buf = true;
    cs->calls_stream = true;
    cs->stats.cmds++;
    if (unlikely(dev->frame_anatomy))

@@ -12794,9 +12794,10 @@ hk_compute_launch_may_write_ro_shadow_buf(const struct hk_cmd_buffer *cmd,
    return false;
 }
 
-/* Whether a precompiled libagx helper launch may write to a non-transfer-only
- * SPARSE_RESIDENCY_BIT buffer outside self-flushing TRANSFER_DST paths
- * (which already track has_unflushed_sparse_xfer_dst). */
+/* Fail-closed allowlist of precompiled libagx helpers that cannot write an
+ * application SPARSE_RESIDENCY_BIT buffer outside self-flushing
+ * has_unflushed_sparse_xfer_dst paths. Any unknown or newly added helper
+ * defaults to true so RO-shadow coherency is never silently dropped. */
 static inline bool
 hk_libagx_may_write_ro_shadow_buf(const struct hk_cmd_buffer *cmd,
                                   enum libagx_program idx)
@@ -12805,23 +12806,168 @@ hk_libagx_may_write_ro_shadow_buf(const struct hk_cmd_buffer *cmd,
       return true;
 
    switch (idx) {
-   case LIBAGX_COPY_XFB_COUNTERS:
-   case LIBAGX_TRACE_RAYS_SELECT_LAUNCH:
-   case LIBAGX_AGX3_AS_COPY:
-   case LIBAGX_AGX3_AS_SERIALIZE:
-   case LIBAGX_AGX3_AS_DESERIALIZE:
-   case LIBAGX_AGX3_AS_RELINK:
-   case LIBAGX_GEN1_AS_COPY:
-   case LIBAGX_GEN1_AS_SERIALIZE:
-   case LIBAGX_GEN1_AS_DESERIALIZE:
-   case LIBAGX_GEN1_AS_DESERIALIZE_REFERENCES:
-   case LIBAGX_GEN1_AS_REBASE:
-   case LIBAGX_GEN1_AS_RESTORE_RECORDS:
-   case LIBAGX_GEN1_AS_EMPTY:
-   case LIBAGX_GEN1_AS_PATCH_TABLE:
-      return true;
-   default:
+   /* Image decode / decompress / clear / copy / mipmap / resolve helpers. */
+   case LIBAGX_AX03_DECODE_Y:
+   case LIBAGX_AX03_DECODE_UV:
+   case LIBAGX_AX12_DECODE_Y:
+   case LIBAGX_AX12_DECODE_UV:
+   case LIBAGX_DECOMPRESS_0:
+   case LIBAGX_DECOMPRESS_1:
+   case LIBAGX_DECOMPRESS_2:
+   case LIBAGX_RESET_COMPRESSION_METADATA_0:
+   case LIBAGX_RESET_COMPRESSION_METADATA_1:
+   case LIBAGX_AGX3_RESET_COMPRESSION_METADATA_0:
+   case LIBAGX_AGX3_RESET_COMPRESSION_METADATA_1:
+   case LIBAGX_AGX3_RESET_COMPRESSION_METADATA_2:
+   case LIBAGX_AGX3_RESET_COMPRESSION_METADATA_3:
+   case LIBAGX_AGX3_RESET_COMPRESSION_METADATA_4:
+   case LIBAGX_AGX3_RESET_COMPRESSION_METADATA_5:
+   case LIBAGX_M5_DECOMPRESS_RGBA16F_0:
+   case LIBAGX_M5_DECOMPRESS_RGBA16F_1:
+   case LIBAGX_AGX3_DECOMPRESS_0:
+   case LIBAGX_AGX3_DECOMPRESS_1:
+   case LIBAGX_AGX3_DECOMPRESS_2:
+   case LIBAGX_AGX3_DECOMPRESS_3:
+   case LIBAGX_AGX3_DECOMPRESS_4:
+   case LIBAGX_AGX3_DECOMPRESS_5:
+   case LIBAGX_FAST_CLEAR_0:
+   case LIBAGX_FAST_CLEAR_1:
+   case LIBAGX_FAST_CLEAR_2:
+   case LIBAGX_FAST_CLEAR_3:
+   case LIBAGX_FAST_CLEAR_4:
+   case LIBAGX_FAST_CLEAR_5:
+   case LIBAGX_FAST_CLEAR_6:
+   case LIBAGX_FAST_CLEAR_7:
+   case LIBAGX_FAST_CLEAR_8:
+   case LIBAGX_FAST_CLEAR_9:
+   case LIBAGX_FAST_CLEAR_10:
+   case LIBAGX_FAST_CLEAR_11:
+   case LIBAGX_FAST_CLEAR_12:
+   case LIBAGX_FAST_CLEAR_13:
+   case LIBAGX_FAST_CLEAR_14:
+   case LIBAGX_COPY_IMAGE_0:
+   case LIBAGX_COPY_IMAGE_1:
+   case LIBAGX_COPY_IMAGE_2:
+   case LIBAGX_COPY_IMAGE_3:
+   case LIBAGX_COPY_IMAGE_4:
+   case LIBAGX_COPY_IMAGE_5:
+   case LIBAGX_MIPMAP_UNORM8X4:
+   case LIBAGX_MIPMAP_UNORM8X4_2LEVEL:
+   case LIBAGX_MIPMAP_UNORM8X4_ODD:
+   case LIBAGX_RESOLVE_UNORM8X4:
+   /* Driver-internal indirect/VDM/DGC/mesh/task/geom/tess/RT/AS setup and
+    * query-pool internal state helpers (never write an application VkBuffer). */
+   case LIBAGX_AGX3_AS_COPY_INDIRECT_SETUP:
+   case LIBAGX_AGX3_AS_SERIALIZE_INDIRECT_SETUP:
+   case LIBAGX_AGX3_AS_DESERIALIZE_INDIRECT_SETUP:
+   case LIBAGX_AGX3_AS_PROPERTY:
+   case LIBAGX_GEN1_AS_PROPERTY:
+   case LIBAGX_PREDICATE_INDIRECT_0:
+   case LIBAGX_PREDICATE_INDIRECT_1:
+   case LIBAGX_BUILD_INDIRECT_VDM:
+   case LIBAGX_BUILD_INDIRECT_VDM_COALESCE:
+   case LIBAGX_PATCH_VDM_INDIRECT_COUNT:
+   case LIBAGX_PATCH_VDM_INDIRECT_COUNT_BATCH:
+   case LIBAGX_G17P_PATCH_MESH_SKIP:
+   case LIBAGX_DRAW_INDIRECT_BYTE_COUNT:
+   case LIBAGX_M5_TASK_DISPATCH:
+   case LIBAGX_INCREMENT_IA_MULTI:
+   case LIBAGX_M5_COUNT_TASK_INVOCATIONS:
+   case LIBAGX_TASK_SETUP:
+   case LIBAGX_MESH_CONSERVATIVE_PREP:
+   case LIBAGX_MESH_CONSERVATIVE_PREP_BATCH:
+   case LIBAGX_MESH_CONSERVATIVE_FINISH:
+   case LIBAGX_MESH_CONSERVATIVE_FINISH_BATCH:
+   case LIBAGX_CONDITIONAL_RENDER:
+   case LIBAGX_CONDITIONAL_RENDER_MULTI:
+   case LIBAGX_WRITE_ADJ_INDICES:
+   case LIBAGX_WRITE_ADJ_INDICES_INDIRECT:
+   case LIBAGX_DRAW_WITHOUT_ADJ:
+   case LIBAGX_DRAW_ROBUST_INDEX_0:
+   case LIBAGX_DRAW_ROBUST_INDEX_1:
+   case LIBAGX_DRAW_ROBUST_INDEX_2:
+   case LIBAGX_DRAW_ROBUST_INDEX_BATCH_0:
+   case LIBAGX_DRAW_ROBUST_INDEX_BATCH_1:
+   case LIBAGX_DRAW_ROBUST_INDEX_BATCH_2:
+   case LIBAGX_DRAW_ROBUST_INDEX_JOBS_0:
+   case LIBAGX_DRAW_ROBUST_INDEX_JOBS_1:
+   case LIBAGX_DRAW_ROBUST_INDEX_JOBS_2:
+   case LIBAGX_DGC_DRAW_INDEXED:
+   case LIBAGX_TRACE_RAYS_SELECT_SETUP:
+   case LIBAGX_TRACE_RAYS_INDIRECT_SETUP:
+   case LIBAGX_G18_NOOP:
+   case LIBAGX_G18_INDIRECT_LAUNCH:
+   case LIBAGX_DGC_PATCH_ROOTS:
+   case LIBAGX_DGC_PATCH_ROOTS_BATCH:
+   case LIBAGX_BUILD_DGC_VDM_BATCH:
+   case LIBAGX_DGC_SELECT_ACTIONS:
+   case LIBAGX_DGC_WIDEN_INDICES:
+   case LIBAGX_INCREMENT_IA:
+   case LIBAGX_INCREMENT_IA_RESTART:
+   case LIBAGX_INCREMENT_IA_RESTART_NONNULL:
+   case LIBAGX_UNROLL_RESTART_0:
+   case LIBAGX_UNROLL_RESTART_1:
+   case LIBAGX_UNROLL_RESTART_2:
+   case LIBAGX_UNROLL_RESTART_3:
+   case LIBAGX_UNROLL_RESTART_4:
+   case LIBAGX_UNROLL_RESTART_5:
+   case LIBAGX_UNROLL_RESTART_6:
+   case LIBAGX_UNROLL_RESTART_7:
+   case LIBAGX_UNROLL_RESTART_8:
+   case LIBAGX_UNROLL_RESTART_9:
+   case LIBAGX_UNROLL_RESTART_10:
+   case LIBAGX_UNROLL_RESTART_PATCHES:
+   case LIBAGX_GS_SETUP_INDIRECT:
+   case LIBAGX_GS_SETUP_INDIRECT_BATCH:
+   case LIBAGX_PREFIX_SUM_GEOM:
+   case LIBAGX_PREFIX_SUM_TESS_0:
+   case LIBAGX_PREFIX_SUM_TESS_1:
+   case LIBAGX_PREFIX_SUM_TESS_BATCH:
+   case LIBAGX_LINE_STIPPLE_SETUP:
+   case LIBAGX_RESET_QUERY_0:
+   case LIBAGX_RESET_QUERY_1:
+   case LIBAGX_RESET_QUERY_2:
+   case LIBAGX_RESET_QUERY_3:
+   case LIBAGX_RESET_QUERY_4:
+   case LIBAGX_MERGE_OCCLUSION:
+   case LIBAGX_INCREMENT_STATISTIC:
+   case LIBAGX_COUNT_EVENT_RESET:
+   case LIBAGX_INCREMENT_CS_INVOCATIONS:
+   case LIBAGX_SETUP_INDIRECT_DISPATCH:
+   case LIBAGX_COPY_TIMESTAMPS:
+   case LIBAGX_TESS_SETUP_INDIRECT:
+   case LIBAGX_TESS_SETUP_INDIRECT_BATCH:
+   case LIBAGX_TESS_ISOLINE_0:
+   case LIBAGX_TESS_ISOLINE_1:
+   case LIBAGX_TESS_TRI_0:
+   case LIBAGX_TESS_TRI_1:
+   case LIBAGX_TESS_QUAD_0:
+   case LIBAGX_TESS_QUAD_1:
       return false;
+   /* Buffer copy/fill/query-copy/marker helpers: on soft-fault chips every
+    * sparse application VkBuffer destination self-flushes via
+    * has_unflushed_sparse_xfer_dst; fail closed otherwise. */
+   case LIBAGX_FILL:
+   case LIBAGX_FILL_UINT4:
+   case LIBAGX_COPY_UINT4:
+   case LIBAGX_COPY_UINT:
+   case LIBAGX_COPY_UCHAR:
+   case LIBAGX_COPY_QUERY_0:
+   case LIBAGX_COPY_QUERY_1:
+   case LIBAGX_COPY_QUERY_2:
+   case LIBAGX_COPY_QUERY_3:
+   case LIBAGX_COPY_QUERY_4:
+   case LIBAGX_COPY_QUERY_G17P_0:
+   case LIBAGX_COPY_QUERY_G17P_1:
+   case LIBAGX_COPY_QUERY_G17P_2:
+   case LIBAGX_COPY_QUERY_G17P_3:
+   case LIBAGX_COPY_QUERY_G17P_4:
+   case LIBAGX_WRITE_U32:
+   case LIBAGX_WRITE_U32S:
+   case LIBAGX_WRITE_U32S_ORDERED:
+      return !agx_sparse_unmapped_alias(&hk_cmd_buffer_device(cmd)->dev);
+   default:
+      return true;
    }
 }
 
