@@ -757,6 +757,10 @@ struct agx_batch {
    uint32_t failed_syncobjs[2];
    bool submit_quarantined;
    uint32_t draws;
+
+   /* Draws whose indices were copied on the GPU because this batch writes the
+    * index buffer, see agx_realign_indices_gpu() */
+   uint32_t index_realigns;
    /* Source hash of the last fragment shader drawn (ASAHI_MESA_DEBUG=stats). */
    uint32_t last_fs_source;
 

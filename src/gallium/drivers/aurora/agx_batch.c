@@ -608,6 +608,7 @@ agx_batch_init(struct agx_context *ctx,
    batch->render_dropped = false;
    batch->draws_refused = 0;
    batch->draws = 0;
+   batch->index_realigns = 0;
    batch->g17g_prims = 0;
    batch->g17g_small_budget = false;
    batch->incoherent_writes = false;

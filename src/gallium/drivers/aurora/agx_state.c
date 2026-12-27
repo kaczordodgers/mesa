@@ -23987,6 +23987,46 @@ agx_draw_vbo_repeat(struct agx_context *ctx, const struct pipe_draw_info *info,
    return true;
 }
 
+/* Copy indices to a dword aligned buffer on the GPU if a batch that is not
+ * finished writes them: glBufferSubData() into a busy element buffer is such a
+ * copy (agx_stage_buffer_write()). Reading them on the CPU would wait for that
+ * batch, and so for the frame that still reads the old indices.
+ *
+ * Each of these draws costs a compute pass, so after a number of them for one
+ * writer let the CPU wait once and read all the others.
+ */
+#define AGX_MAX_GPU_INDEX_REALIGNS 16
+
+static struct pipe_resource *
+agx_realign_indices_gpu(struct agx_context *ctx, struct pipe_resource *source,
+                        unsigned offset, unsigned size)
+{
+   struct pipe_context *pctx = &ctx->base;
+   const uint32_t handle = agx_resource(source)->bo->handle;
+   struct agx_batch *writer = agx_writer_get(ctx, handle);
+
+   /* Polling retires a finished writer, and then the CPU can read. */
+   if (!writer || writer->index_realigns >= AGX_MAX_GPU_INDEX_REALIGNS ||
+       agx_poll_batch(ctx, writer) ||
+       !agx_precomp_launchable(ctx, LIBAGX_COPY_UINT4) ||
+       !agx_precomp_launchable(ctx, LIBAGX_COPY_UCHAR))
+      return NULL;
+
+   struct pipe_resource *aligned = pipe_buffer_create(
+      pctx->screen, PIPE_BIND_INDEX_BUFFER, PIPE_USAGE_DEFAULT, size);
+   if (!aligned)
+      return NULL;
+
+   writer->index_realigns++;
+   agx_copy_buffer_range(pctx, aligned, 0, source, offset, size);
+
+   /* The copy was not recorded */
+   if (!agx_writer_get(ctx, agx_resource(aligned)->bo->handle))
+      pipe_resource_reference(&aligned, NULL);
+
+   return aligned;
+}
+
 static void
 agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
              unsigned drawid_offset,
@@ -24079,6 +24119,18 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       if (index_offset >= source->width0 ||
           bytes > source->width0 - index_offset)
          return;
+
+      struct pipe_resource *copy =
+         agx_realign_indices_gpu(ctx, source, index_offset, bytes);
+      if (copy) {
+         struct pipe_draw_info aligned = *info;
+         struct pipe_draw_start_count_bias draw = *draws;
+         aligned.index.resource = copy;
+         draw.start = 0;
+         agx_draw_vbo(pctx, &aligned, drawid_offset, NULL, &draw, 1);
+         pipe_resource_reference(&copy, NULL);
+         return;
+      }
 
       struct pipe_transfer *transfer = NULL;
       const void *indices = pipe_buffer_map_range(
