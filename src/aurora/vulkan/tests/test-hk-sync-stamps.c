@@ -5119,6 +5119,86 @@ test_timestamp_no_retroactive_cdm_stall(void)
    }
 }
 
+static void
+vs_to_cs_barrier(struct hk_cmd_buffer *cmd)
+{
+   const VkMemoryBarrier2 mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+   };
+   const VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &mb,
+   };
+   hk_sync_pipeline_barrier_info(cmd, &dep, true);
+}
+
+static void
+test_compute_ta_barrier_req_for_kinds(void)
+{
+   /* 1. stamp_covered(): after an ALL->ALL barrier, R1 (+ts0) and independent
+    * C1 (+ts1, no VDM cut on R1) are followed by a VS->CS barrier and a
+    * COMPUTE_SHADER timestamp ts2. ts2 must NOT fold onto C1 via stamp_copy;
+    * it must emit a new carrier waiting on R1. */
+   {
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cmd = new_cmd(AGX_CHIP_G14G, true);
+      hk_sync_barrier(cmd, HK_SYNC_ALL, HK_SYNC_ALL);
+      render(cmd);
+      stamp(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0);
+      struct hk_cs *c1 = dispatch(cmd);
+      stamp(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 1);
+      vs_to_cs_barrier(cmd);
+      stamp(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 2);
+      struct hk_cs *last =
+         list_last_entry(&cmd->control_streams, struct hk_cs, node);
+      const bool ok_sub = submit(q, &cmd, 1);
+      T("stamp_covered does not fold VS->CS stamp onto independent C1",
+        ok_sub && cmd->sync.stamp_copy_count == 0 && last != c1 &&
+           is_end(last, 2) && last->sync.resolved.barrier[HK_SYNC_VDM] == 1);
+   }
+
+   /* 2. hk_sync_pre_gfx_wait_all(): widening a pre_gfx stream to HK_SYNC_ALL
+    * after a VS->CS barrier must keep the VDM wait on R1. */
+   {
+      struct hk_cmd_buffer *cb = new_cmd(AGX_CHIP_G16G, true);
+      struct hk_cs *r1 = render(cb);
+      vs_to_cs_barrier(cb);
+      hk_sync_begin_rendering(cb, false);
+      struct hk_cs *pre = test_alloc(sizeof(*pre));
+      pre->type = HK_CS_CDM;
+      list_addtail(&pre->node, &cb->control_streams);
+      cb->current_cs.pre_gfx = pre;
+      hk_sync_stream_created(cb, pre, &cb->current_cs.pre_gfx, true);
+      hk_sync_pre_gfx_wait_all(cb, pre);
+      hk_sync_end_rendering(cb, false);
+      T("hk_sync_pre_gfx_wait_all keeps VS->CS VDM cut on R1",
+        pre->sync.dep[HK_SYNC_VDM].cut == r1);
+   }
+
+   /* 3. hk_sync_stream_created() (g17p_storage_decomp_recording): creating a
+    * Gen9 storage-RT decompress pre_gfx stream after a VS->CS barrier must
+    * keep the VDM wait on R1. */
+   {
+      struct hk_cmd_buffer *cb = new_cmd(AGX_CHIP_G17P, true);
+      struct hk_cs *r1 = render(cb);
+      vs_to_cs_barrier(cb);
+      hk_sync_begin_rendering(cb, false);
+      cb->state.g17p_storage_decomp_recording = true;
+      struct hk_cs *pre = test_alloc(sizeof(*pre));
+      pre->type = HK_CS_CDM;
+      list_addtail(&pre->node, &cb->control_streams);
+      cb->current_cs.pre_gfx = pre;
+      hk_sync_stream_created(cb, pre, &cb->current_cs.pre_gfx, true);
+      cb->state.g17p_storage_decomp_recording = false;
+      hk_sync_end_rendering(cb, false);
+      T("g17p_storage_decomp pre_gfx keeps VS->CS VDM cut on R1",
+        pre->sync.dep[HK_SYNC_VDM].cut == r1);
+   }
+}
+
 int
 main(void)
 {
@@ -5156,6 +5236,7 @@ main(void)
    test_deferred_lead_ts_detach_and_vdm_absorb();
    test_empty_cdm_ts_coalesce();
    test_in_pass_marker_post_gfx_ts_carrier();
+   test_compute_ta_barrier_req_for_kinds();
    test_timestamp_no_retroactive_cdm_stall();
 
    printf("%u tests, %u failures\n", tests, failures);
