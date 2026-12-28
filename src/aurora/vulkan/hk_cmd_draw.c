@@ -2641,10 +2641,22 @@ hk_g18_note_render_resources(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 }
 
 static inline void
+hk_sync_note_draw_fs(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   if (cmd->in_meta ||
+       (gfx->shaders[MESA_SHADER_FRAGMENT] != NULL &&
+        gfx->shaders[MESA_SHADER_FRAGMENT] != dev->null_fs))
+      cs->sync.has_fs = true;
+}
+
+static inline void
 hk_m5_note_render_resources(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
+   hk_sync_note_draw_fs(cmd, cs);
    /* Native AGX3 chips publish no render resources. hk_flush_gfx_state() has
     * already added the memory writes of every bound program to the stream. */
    if (likely(agx_chip_native_agx3(dev->dev.chip))) {
@@ -37443,6 +37455,7 @@ hk_agx3_fast_direct_draw_finish(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    cs->current = out;
    cs->stats.calls += draws;
    cs->stats.cmds += draws;
+   hk_sync_note_draw_fs(cmd, cs);
    if (unlikely(hk_sync_vtx_vb_ranges_need_check(cmd, cs, indexed))) {
       const struct hk_shader *hw_vs = cmd->state.gfx.direct_draw_fast.hw_vs;
       if (indexed || !hw_vs || hw_vs->info.vs.attribs_read != 0)
@@ -38059,6 +38072,7 @@ hk_draw_impl_body(struct hk_cmd_buffer *cmd, uint16_t draw_id,
          continue;
 
       cs->stats.calls++;
+      hk_sync_note_draw_fs(cmd, cs);
       if (unlikely(!cmd->in_meta && cmd->state.gfx.physical_access_stages)) {
          hk_cs_note_bda_access(cmd, cs,
                                cmd->state.gfx.physical_write_stages != 0);
@@ -38507,6 +38521,7 @@ hk_record_mesh_launch_continuation(
    }
    cs->current += AGX_VDM_MESH_DISPATCH_LENGTH;
    cs->stats.calls++;
+   hk_sync_note_draw_fs(cmd, cs);
    if (unlikely(!cmd->in_meta && cmd->state.gfx.physical_access_stages))
       hk_cs_note_bda_access(cmd, cs, cmd->state.gfx.physical_write_stages != 0);
    hk_note_attachmentless_draws(cmd, cs, 1);
@@ -42460,6 +42475,7 @@ hk_agx2_emit_indirect_count_chunk(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    cs->current = out;
    cs->stats.calls += count;
    cs->stats.cmds += count;
+   hk_sync_note_draw_fs(cmd, cs);
    {
       const uint64_t sz = draw.indexed ? sizeof(VkDrawIndexedIndirectCommand)
                                        : sizeof(VkDrawIndirectCommand);
@@ -42540,6 +42556,7 @@ hk_agx2_emit_indirect_multi(struct hk_cmd_buffer *cmd, uint64_t base,
       if (!hk_agx2_emit_indirect_count_chunk(cmd, cs, draw, first, count,
                                             stride, vertex))
          break;
+      hk_sync_note_draw_fs(cmd, cs);
       first += count;
    }
 

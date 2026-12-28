@@ -4000,6 +4000,8 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
        * for RAW wait calculation, then prune all Z/S footprints before
        * hk_sync_end_rendering() commits written pass records. */
       vdm_cs->sync.att_bloom = color_att_bloom;
+      open_cs->sync.reads_images = true;
+      open_cs->sync.writes_images = true;
       hk_sync_pass_prune_zs_footprints_ex(cmd, any_uses_stencil);
       hk_sync_replace_render_into_cs_ex(cmd, vdm_cs, open_cs, stream_kinds,
                                         read_bloom, cdm_ro_stages);
@@ -4013,6 +4015,10 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       cmd->sync.kind_override = stream_kinds;
 
       struct hk_cs *cdm_cs = hk_cmd_buffer_get_cs(cmd, true /* compute */);
+      if (cdm_cs) {
+         cdm_cs->sync.reads_images = true;
+         cdm_cs->sync.writes_images = true;
+      }
       bool dispatched = cdm_cs != NULL;
       uint32_t emitted = 0;
       for (uint32_t d = 0; d < draw_count && dispatched; ++d) {

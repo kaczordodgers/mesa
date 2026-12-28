@@ -995,7 +995,8 @@ hk_render_pack_pre_cs_refusal_ex(
          state->writes_memory ? run_vdm_kinds
                               : (run_vdm_kinds & ~HK_SYNC_GFX);
       if ((bs_pre->sync.dep[HK_SYNC_VDM].prior & vdm_dep_mask) ||
-          (bs_pre->sync.dep_ta[HK_SYNC_VDM].prior & vdm_dep_mask))
+          (bs_pre->sync.dep_ta[HK_SYNC_VDM].prior & vdm_dep_mask) ||
+          (bs_pre->sync.dep_cdm_vdm_ta.prior & vdm_dep_mask))
          return "pre-graphics depends on render";
       if (pre_uses_vtx_indirect &&
           (run_vdm_tail_req_vtx_indirect & run_vdm_kinds))
@@ -1022,7 +1023,8 @@ hk_render_pack_pre_cs_refusal_ex(
    if (state->writes_memory)
       return "api compute after memory write";
    if ((bs_pre->sync.dep[HK_SYNC_VDM].prior & run_vdm_kinds) ||
-       (bs_pre->sync.dep_ta[HK_SYNC_VDM].prior & run_vdm_kinds))
+       (bs_pre->sync.dep_ta[HK_SYNC_VDM].prior & run_vdm_kinds) ||
+       (bs_pre->sync.dep_cdm_vdm_ta.prior & run_vdm_kinds))
       return "api compute depends on render";
    if (pre_uses_vtx_indirect &&
        (run_vdm_tail_req_vtx_indirect & run_vdm_kinds))
@@ -1356,6 +1358,8 @@ hk_render_pack_member_refusal_streams(const struct hk_cmd_buffer *cmd,
          if (pre->sync.dep[sq].cut || pre->sync.dep_ta[sq].cut)
             return "pre in-buffer dependency";
       }
+      if (pre->sync.dep_cdm_vdm_ta.cut)
+         return "pre in-buffer dependency";
    }
    if (post) {
       const char *why = hk_render_pack_aux_cdm_refusal(post, true, false);
@@ -1367,6 +1371,8 @@ hk_render_pack_member_refusal_streams(const struct hk_cmd_buffer *cmd,
            post->sync.dep[HK_SYNC_VDM].cut != cs) ||
           (post->sync.dep_ta[HK_SYNC_VDM].cut &&
            post->sync.dep_ta[HK_SYNC_VDM].cut != cs) ||
+          (post->sync.dep_cdm_vdm_ta.cut &&
+           post->sync.dep_cdm_vdm_ta.cut != cs) ||
           (post->sync.dep[HK_SYNC_CDM].cut &&
            post->sync.dep[HK_SYNC_CDM].cut != pre) ||
           (post->sync.dep_ta[HK_SYNC_CDM].cut &&
@@ -1399,6 +1405,8 @@ hk_render_pack_member_refusal_streams(const struct hk_cmd_buffer *cmd,
    if (cmd->sync.req_vtx_indirect[HK_SYNC_CDM].cut &&
        cmd->sync.req_vtx_indirect[HK_SYNC_CDM].cut != pre &&
        cmd->sync.req_vtx_indirect[HK_SYNC_CDM].cut != post)
+      return "tail requirement";
+   if (cmd->sync.req_cdm_vdm_ta.cut && cmd->sync.req_cdm_vdm_ta.cut != cs)
       return "tail requirement";
    util_dynarray_foreach(&cmd->sync_pass_records, struct hk_sync_pass_record,
                          rec) {
@@ -1645,6 +1653,8 @@ hk_render_pack_edge_refusal_streams(const struct hk_cmd_buffer *cmd,
                 !hk_render_pack_cut_has_kind(post->sync.dep_ta[sq].cut))
                return "post in-buffer dependency";
          }
+         if (!hk_render_pack_cut_has_kind(post->sync.dep_cdm_vdm_ta.cut))
+            return "post in-buffer dependency";
       }
       const char *why =
          hk_render_pack_vdm_stream_refusal(cmd, cs, true, true);
@@ -1667,6 +1677,8 @@ hk_render_pack_edge_refusal_streams(const struct hk_cmd_buffer *cmd,
          if (!hk_render_pack_cut_has_kind(cmd->sync.req_vtx_indirect[sq].cut))
             return "tail requirement";
       }
+      if (!hk_render_pack_cut_has_kind(cmd->sync.req_cdm_vdm_ta.cut))
+         return "tail requirement";
       util_dynarray_foreach(&cmd->sync_pass_records, struct hk_sync_pass_record,
                             rec) {
          if ((rec->first == cs) != (rec->last == cs))
@@ -1697,6 +1709,8 @@ hk_render_pack_edge_refusal_streams(const struct hk_cmd_buffer *cmd,
               next_cs->sync.dep[HK_SYNC_VDM].cut != cs) ||
              (next_cs->sync.dep_ta[HK_SYNC_VDM].cut &&
               next_cs->sync.dep_ta[HK_SYNC_VDM].cut != cs) ||
+             (next_cs->sync.dep_cdm_vdm_ta.cut &&
+              next_cs->sync.dep_cdm_vdm_ta.cut != cs) ||
              (next_cs->sync.dep[HK_SYNC_CDM].cut &&
               next_cs->sync.dep[HK_SYNC_CDM].cut != pre) ||
              (next_cs->sync.dep_ta[HK_SYNC_CDM].cut &&
@@ -1717,6 +1731,8 @@ hk_render_pack_edge_refusal_streams(const struct hk_cmd_buffer *cmd,
             if (pre->sync.dep[sq].cut || pre->sync.dep_ta[sq].cut)
                return "pre in-buffer dependency";
          }
+         if (pre->sync.dep_cdm_vdm_ta.cut)
+            return "pre in-buffer dependency";
       }
       const char *why =
          hk_render_pack_vdm_stream_refusal(cmd, cs, true, true);
@@ -1801,6 +1817,8 @@ hk_render_pack_is_empty_fixup(const struct hk_cmd_buffer *cmd,
           cmd->sync.req_vtx_indirect[sq].prior)
          return false;
    }
+   if (cmd->sync.req_cdm_vdm_ta.cut || cmd->sync.req_cdm_vdm_ta.prior)
+      return false;
 
    if (is_resume)
       *is_resume = res;
@@ -1836,6 +1854,8 @@ hk_render_pack_is_empty_bridge(const struct hk_cmd_buffer *cmd)
       if (cmd->sync.req_vtx_indirect[sq].cut)
          return false;
    }
+   if (cmd->sync.req_cdm_vdm_ta.cut)
+      return false;
 
    return true;
 }
@@ -1857,7 +1877,8 @@ hk_render_pack_is_timestamp_only_cb(const struct hk_cmd_buffer *cmd,
        cmd->render_pack.empty_resume || cmd->render_pack.empty_suspend ||
        cmd->render_pack.head || cmd->render_pack.tail ||
        !cmd->render_pack.head_open ||
-       cmd->render_pack.head_dep >= HK_M5_MERGE_DEP_END)
+       cmd->render_pack.head_dep >= HK_M5_MERGE_DEP_END ||
+       cmd->sync.req_cdm_vdm_ta.cut)
       return false;
 
    unsigned stamps = 0;
@@ -1939,6 +1960,49 @@ hk_render_pack_ts_cb_compatible(const struct hk_cmd_buffer *tcmd,
    return true;
 }
 
+static void
+render_pack_chain_add(
+   struct hk_sync_dep *chain,
+   const struct hk_sync_dep left[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ],
+   const struct hk_sync_dep *left_cdm_vdm_ta, const struct hk_sync_dep *req,
+   unsigned sq)
+{
+   const uint16_t chain_kinds = hk_sync_chain_kinds(req->prior);
+   u_foreach_bit(k, chain_kinds) {
+      hk_sync_dep_merge_prior(chain, left[k][sq].prior,
+                              left[k][sq].rpack_vdm_img_bloom);
+      if (left[k][sq].cut)
+         chain->cut = left[k][sq].cut;
+   }
+   if (sq == HK_SYNC_VDM && left_cdm_vdm_ta && (chain_kinds & HK_SYNC_COMPUTE)) {
+      hk_sync_dep_merge_prior(chain, left_cdm_vdm_ta->prior,
+                              left_cdm_vdm_ta->rpack_vdm_img_bloom);
+      if (left_cdm_vdm_ta->cut)
+         chain->cut = left_cdm_vdm_ta->cut;
+   }
+   if (sq == HK_SYNC_VDM && (req->prior & HK_SYNC_XFER_MEM)) {
+      const struct hk_sync_dep *copies = &left[util_logbase2(HK_SYNC_XFER)][sq];
+      if (copies->prior & (HK_SYNC_GFX | HK_SYNC_COMPUTE))
+         chain->prior |= HK_SYNC_GFX_MEM;
+      if (copies->cut && (copies->cut->sync.kind & HK_SYNC_GFX_MEM))
+         chain->cut = copies->cut;
+   }
+   if (sq == HK_SYNC_VDM && (req->prior & HK_SYNC_CHAIN_COMPUTE_MEM)) {
+      u_foreach_bit(k, HK_SYNC_COMPUTE | HK_SYNC_CHAIN_COMPUTE) {
+         const struct hk_sync_dep *compute = &left[k][sq];
+         chain->prior |= hk_sync_vertex_prior(compute->prior);
+         if (compute->cut && (compute->cut->sync.kind & HK_SYNC_GFX_MEM))
+            chain->cut = compute->cut;
+      }
+      if (left_cdm_vdm_ta) {
+         chain->prior |= hk_sync_vertex_prior(left_cdm_vdm_ta->prior);
+         if (left_cdm_vdm_ta->cut &&
+             (left_cdm_vdm_ta->cut->sync.kind & HK_SYNC_GFX_MEM))
+            chain->cut = left_cdm_vdm_ta->cut;
+      }
+   }
+}
+
 /* A member's requirement with what it chains to: as the resolver does between
  * separate command buffers (hk_sync_chain_kinds(), chain_writers()), it takes
  * over what the members before it, in `left`, made its first scope wait for.
@@ -1946,31 +2010,23 @@ hk_render_pack_ts_cb_compatible(const struct hk_cmd_buffer *tcmd,
 static struct hk_sync_dep
 render_pack_chain(
    const struct hk_sync_dep left[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ],
-   const struct hk_sync_dep *req, unsigned sq)
+   const struct hk_sync_dep *left_cdm_vdm_ta, const struct hk_sync_dep *req,
+   unsigned sq)
 {
    struct hk_sync_dep chain = *req;
    chain.cut = NULL;
-   u_foreach_bit(k, hk_sync_chain_kinds(req->prior)) {
-      hk_sync_dep_merge_prior(&chain, left[k][sq].prior,
-                              left[k][sq].rpack_vdm_img_bloom);
-      if (left[k][sq].cut)
-         chain.cut = left[k][sq].cut;
-   }
-   if (sq == HK_SYNC_VDM && (req->prior & HK_SYNC_XFER_MEM)) {
-      const struct hk_sync_dep *copies = &left[util_logbase2(HK_SYNC_XFER)][sq];
-      if (copies->prior & (HK_SYNC_GFX | HK_SYNC_COMPUTE))
-         chain.prior |= HK_SYNC_GFX_MEM;
-      if (copies->cut && (copies->cut->sync.kind & HK_SYNC_GFX_MEM))
-         chain.cut = copies->cut;
-   }
-   if (sq == HK_SYNC_VDM && (req->prior & HK_SYNC_CHAIN_COMPUTE_MEM)) {
-      u_foreach_bit(k, HK_SYNC_COMPUTE | HK_SYNC_CHAIN_COMPUTE) {
-         const struct hk_sync_dep *compute = &left[k][sq];
-         chain.prior |= hk_sync_vertex_prior(compute->prior);
-         if (compute->cut && (compute->cut->sync.kind & HK_SYNC_GFX_MEM))
-            chain.cut = compute->cut;
-      }
-   }
+   render_pack_chain_add(&chain, left, left_cdm_vdm_ta, req, sq);
+   return chain;
+}
+
+static struct hk_sync_dep
+render_pack_chain_only(
+   const struct hk_sync_dep left[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ],
+   const struct hk_sync_dep *left_cdm_vdm_ta, const struct hk_sync_dep *req,
+   unsigned sq)
+{
+   struct hk_sync_dep chain = {0};
+   render_pack_chain_add(&chain, left, left_cdm_vdm_ta, req, sq);
    return chain;
 }
 
@@ -2027,10 +2083,13 @@ render_pack_fold_bridge_reqs(
       hk_sync_note_alias_att_bloom(packet, source->sync.alias_att_bloom_gen);
    struct hk_sync_dep left[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
    memcpy(left, packet->sync.req, sizeof(left));
+   const struct hk_sync_dep left_cdm_vdm_ta = packet->sync.req_cdm_vdm_ta;
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
       for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
          const struct hk_sync_dep *req = &source->sync.req[k][sq];
-         const struct hk_sync_dep chain = render_pack_chain(left, req, sq);
+         const struct hk_sync_dep chain = render_pack_chain(
+            left, BITFIELD_BIT(k) == HK_SYNC_COMPUTE ? NULL : &left_cdm_vdm_ta,
+            req, sq);
          const uint64_t cdm_img_bloom =
             render_pack_cdm_img_bloom(source, req, &chain);
          if (sq == HK_SYNC_CDM && BITFIELD_BIT(k) == HK_SYNC_GFX_IMG)
@@ -2055,7 +2114,8 @@ render_pack_fold_bridge_reqs(
       }
       {
          const struct hk_sync_dep *ireq = &source->sync.req_vtx_indirect[sq];
-         const struct hk_sync_dep ichain = render_pack_chain(left, ireq, sq);
+         const struct hk_sync_dep ichain =
+            render_pack_chain(left, &left_cdm_vdm_ta, ireq, sq);
          hk_sync_dep_merge_prior(&packet->sync.req_vtx_indirect[sq],
                                  ichain.prior, ichain.rpack_vdm_img_bloom);
          if (ireq->cut || (sq == HK_SYNC_VDM &&
@@ -2066,6 +2126,34 @@ render_pack_fold_bridge_reqs(
                                     ichain.rpack_vdm_img_bloom);
             hk_sync_dep_merge_prior(&cs->sync.dep_ta[sq], ichain.prior,
                                     ichain.rpack_vdm_img_bloom);
+         }
+      }
+      if (sq == HK_SYNC_VDM) {
+         const struct hk_sync_dep *tareq = &source->sync.req_cdm_vdm_ta;
+         const struct hk_sync_dep ta_chained =
+            render_pack_chain_only(left, NULL, tareq, HK_SYNC_VDM);
+         const unsigned comp_k = util_logbase2(HK_SYNC_COMPUTE);
+         hk_sync_dep_merge_prior(&packet->sync.req_cdm_vdm_ta, tareq->prior,
+                                 tareq->rpack_vdm_img_bloom);
+         if (tareq->cut || (tareq->prior & *preceding_kinds))
+            packet->sync.req_cdm_vdm_ta.cut = cs;
+         hk_sync_dep_merge_prior(&packet->sync.req[comp_k][HK_SYNC_VDM],
+                                 ta_chained.prior,
+                                 ta_chained.rpack_vdm_img_bloom);
+         if (ta_chained.cut)
+            packet->sync.req[comp_k][HK_SYNC_VDM].cut = cs;
+         if ((carry | ta_carry) & HK_SYNC_COMPUTE) {
+            struct hk_sync_dep ta_full = ta_chained;
+            hk_sync_dep_merge_prior(&ta_full, tareq->prior,
+                                    tareq->rpack_vdm_img_bloom);
+            if (carry & HK_SYNC_COMPUTE)
+               hk_sync_dep_merge_prior(&cs->sync.dep[HK_SYNC_VDM],
+                                       ta_full.prior,
+                                       ta_full.rpack_vdm_img_bloom);
+            if (ta_carry & HK_SYNC_COMPUTE)
+               hk_sync_dep_merge_prior(&cs->sync.dep_ta[HK_SYNC_VDM],
+                                       ta_full.prior,
+                                       ta_full.rpack_vdm_img_bloom);
          }
       }
    }
@@ -2182,11 +2270,17 @@ hk_render_pack_add_ts_cb_suffix(
                                  left->rpack_vdm_img_bloom);
       }
    }
+   hk_sync_dep_merge_prior(&cs->sync.dep[HK_SYNC_VDM],
+                           packet->sync.req_cdm_vdm_ta.prior,
+                           packet->sync.req_cdm_vdm_ta.rpack_vdm_img_bloom);
    list_for_each_entry(const struct hk_cs, tcs, &source->control_streams, node) {
       for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
          hk_sync_dep_merge_prior(&cs->sync.dep[sq], tcs->sync.dep[sq].prior,
                                  tcs->sync.dep[sq].rpack_vdm_img_bloom);
       }
+      hk_sync_dep_merge_prior(&cs->sync.dep[HK_SYNC_VDM],
+                              tcs->sync.dep_cdm_vdm_ta.prior,
+                              tcs->sync.dep_cdm_vdm_ta.rpack_vdm_img_bloom);
    }
 
    render_pack_fold_bridge_clear_state(packet, cs, source);
@@ -2348,6 +2442,7 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    bool att_img_dims_unknown = false;
    uint8_t vtx_img_dims = 0;
    bool vtx_img_full = false;
+   bool has_fs = false;
    bool atts_exact = true;
    bool any_atts = false;
    struct hk_sync_att_list written_atts = {0};
@@ -2371,6 +2466,7 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       vtx_vb |= item->sync.vtx_vb;
       vtx_ubo |= item->sync.vtx_ubo;
       vtx_indirect |= item->sync.vtx_indirect;
+      has_fs |= item->sync.has_fs;
       if (item->render_pack_elided != first->render_pack_elided)
          elided_diff = true;
       zls_elided_all &= item->render_pack_zls_elided_aspects;
@@ -2489,6 +2585,7 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    cs->sync.vtx_img_bloom = vtx_img_bloom;
    cs->sync.vtx_img_dims = vtx_img_dims;
    cs->sync.vtx_img_full = vtx_img_full;
+   cs->sync.has_fs = has_fs;
    cs->sync.atts_exact = atts_exact;
    cs->sync.written_atts = written_atts;
    cs->sync.excl_atts = excl_atts;
@@ -2918,13 +3015,14 @@ hk_render_pack_add_ex_suffix(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    }
    struct hk_sync_dep left[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
    memcpy(left, packet->sync.req, sizeof(left));
+   const struct hk_sync_dep left_cdm_vdm_ta = packet->sync.req_cdm_vdm_ta;
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
       /* What the member itself waits for chains to the tails of the members
        * before it, like its own tail below. Of what that names, the packet
        * waits for the work before it. hk_render_pack_boundary() has ordered
        * the members. */
       const struct hk_sync_dep whole =
-         render_pack_chain(left, &item->sync.dep[sq], sq);
+         render_pack_chain(left, &left_cdm_vdm_ta, &item->sync.dep[sq], sq);
       hk_sync_dep_merge_prior(&cs->sync.dep[sq], whole.prior,
                               whole.rpack_vdm_img_bloom);
       const struct hk_sync_dep ta = {
@@ -2934,7 +3032,8 @@ hk_render_pack_add_ex_suffix(struct hk_cmd_buffer *packet, struct hk_cs *cs,
                                    ? item->sync.lead_ts_saved_dep_ta_bloom[sq]
                                    : item->sync.dep_ta[sq].rpack_vdm_img_bloom,
       };
-      const struct hk_sync_dep vertex = render_pack_chain(left, &ta, sq);
+      const struct hk_sync_dep vertex =
+         render_pack_chain(left, &left_cdm_vdm_ta, &ta, sq);
       hk_sync_dep_merge_prior(&cs->sync.dep_ta[sq], vertex.prior,
                               vertex.rpack_vdm_img_bloom);
       if (sq == HK_SYNC_VDM) {
@@ -2945,7 +3044,7 @@ hk_render_pack_add_ex_suffix(struct hk_cmd_buffer *packet, struct hk_cs *cs,
             .rpack_vdm_img_bloom = UINT64_MAX,
          };
          cs->sync.dep_ta_img_prior |=
-            render_pack_chain(left, &images, sq).prior;
+            render_pack_chain(left, &left_cdm_vdm_ta, &images, sq).prior;
       }
       /* For a multi-stream tail edge (first member with prefix streams emitted
        * before this packet), in-buffer cuts into the prefix become prior waits
@@ -2967,7 +3066,9 @@ hk_render_pack_add_ex_suffix(struct hk_cmd_buffer *packet, struct hk_cs *cs,
          continue;
       for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
          const struct hk_sync_dep *req = &source->sync.req[k][sq];
-         const struct hk_sync_dep chain = render_pack_chain(left, req, sq);
+         const struct hk_sync_dep chain = render_pack_chain(
+            left, BITFIELD_BIT(k) == HK_SYNC_COMPUTE ? NULL : &left_cdm_vdm_ta,
+            req, sq);
          const uint64_t cdm_img_bloom =
             render_pack_cdm_img_bloom(source, req, &chain);
          if (sq == HK_SYNC_CDM && BITFIELD_BIT(k) == HK_SYNC_GFX_IMG)
@@ -3013,7 +3114,8 @@ hk_render_pack_add_ex_suffix(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       }
       {
          const struct hk_sync_dep *ireq = &source->sync.req_vtx_indirect[sq];
-         const struct hk_sync_dep ichain = render_pack_chain(left, ireq, sq);
+         const struct hk_sync_dep ichain =
+            render_pack_chain(left, &left_cdm_vdm_ta, ireq, sq);
          hk_sync_dep_merge_prior(&packet->sync.req_vtx_indirect[sq],
                                  ichain.prior, ichain.rpack_vdm_img_bloom);
          if (sq == HK_SYNC_VDM &&
@@ -3039,6 +3141,45 @@ hk_render_pack_add_ex_suffix(struct hk_cmd_buffer *packet, struct hk_cs *cs,
             hk_sync_dep_merge_prior(&cs->sync.dep[sq], ireq_prior, ireq_bloom);
             hk_sync_dep_merge_prior(&cs->sync.dep_ta[sq], ireq_prior,
                                     ireq_bloom);
+         }
+      }
+      if (sq == HK_SYNC_VDM) {
+         const struct hk_sync_dep *tareq = &source->sync.req_cdm_vdm_ta;
+         const struct hk_sync_dep ta_chained =
+            render_pack_chain_only(left, NULL, tareq, HK_SYNC_VDM);
+         const unsigned comp_k = util_logbase2(HK_SYNC_COMPUTE);
+         hk_sync_dep_merge_prior(&packet->sync.req_cdm_vdm_ta, tareq->prior,
+                                 tareq->rpack_vdm_img_bloom);
+         if (tareq->cut == item || (tareq->prior & *preceding_kinds))
+            packet->sync.req_cdm_vdm_ta.cut = cs;
+         hk_sync_dep_merge_prior(&packet->sync.req[comp_k][HK_SYNC_VDM],
+                                 ta_chained.prior,
+                                 ta_chained.rpack_vdm_img_bloom);
+         if (ta_chained.cut)
+            packet->sync.req[comp_k][HK_SYNC_VDM].cut = cs;
+         if (!last && ((carry | ta_carry) & HK_SYNC_COMPUTE)) {
+            struct hk_sync_dep ta_full = ta_chained;
+            hk_sync_dep_merge_prior(&ta_full, tareq->prior,
+                                    tareq->rpack_vdm_img_bloom);
+            if (first && has_prefix && tareq->cut) {
+               uint16_t cut_kind = 0;
+               if (tareq->cut->sync.seq < item->sync.seq ||
+                   (tareq->cut->sync.seq == item->sync.seq &&
+                    tareq->cut->sync.pre_seq < item->sync.pre_seq))
+                  cut_kind = tareq->cut->sync.kind;
+               else
+                  cut_kind = prefix_last_kind[HK_SYNC_VDM];
+               if (cut_kind)
+                  hk_sync_dep_merge_prior(&ta_full, cut_kind, UINT64_MAX);
+            }
+            if (carry & HK_SYNC_COMPUTE)
+               hk_sync_dep_merge_prior(&cs->sync.dep[HK_SYNC_VDM],
+                                       ta_full.prior,
+                                       ta_full.rpack_vdm_img_bloom);
+            if (ta_carry & HK_SYNC_COMPUTE)
+               hk_sync_dep_merge_prior(&cs->sync.dep_ta[HK_SYNC_VDM],
+                                       ta_full.prior,
+                                       ta_full.rpack_vdm_img_bloom);
          }
       }
    }
@@ -3332,6 +3473,18 @@ hk_render_pack_build_slice(struct hk_cmd_buffer *slice,
             }
          }
       }
+      if (dst->sync.dep_cdm_vdm_ta.cut) {
+         struct hk_cs *mapped = find_slice_copy(
+            dst->sync.dep_cdm_vdm_ta.cut, first_orig, last_orig, cs_storage);
+         if (mapped) {
+            dst->sync.dep_cdm_vdm_ta.cut = mapped;
+         } else {
+            hk_sync_dep_merge_prior(&dst->sync.dep_cdm_vdm_ta,
+                                    dst->sync.dep_cdm_vdm_ta.cut->sync.kind,
+                                    UINT64_MAX);
+            dst->sync.dep_cdm_vdm_ta.cut = NULL;
+         }
+      }
 
       list_addtail(&dst->node, &slice->control_streams);
       const unsigned sq = hk_sync_sq(dst);
@@ -3422,6 +3575,42 @@ hk_render_pack_build_slice(struct hk_cmd_buffer *slice,
             }
          } else if (req->cut == head_vdm || req->cut == head_pre) {
             hk_sync_dep_merge_prior(&slice->sync.req_vtx_indirect[sq],
+                                    req->cut->sync.kind, UINT64_MAX);
+         }
+      }
+   }
+
+   {
+      const struct hk_sync_dep *req = &source->sync.req_cdm_vdm_ta;
+      if (carry_tail_req) {
+         hk_sync_dep_merge_prior(&slice->sync.req_cdm_vdm_ta, req->prior,
+                                 req->rpack_vdm_img_bloom);
+         if (req->cut) {
+            struct hk_cs *mapped =
+               find_slice_copy(req->cut, first_orig, last_orig, cs_storage);
+            if (mapped)
+               slice->sync.req_cdm_vdm_ta.cut = mapped;
+            else if (req->cut == head_vdm || req->cut == head_pre)
+               hk_sync_dep_merge_prior(&slice->sync.req_cdm_vdm_ta,
+                                       req->cut->sync.kind, UINT64_MAX);
+         }
+      } else if (carry_in_slice_req && req->cut) {
+         struct hk_cs *mapped =
+            find_slice_copy(req->cut, first_orig, last_orig, cs_storage);
+         if (mapped) {
+            slice->sync.req_cdm_vdm_ta.cut = mapped;
+         } else if (req->cut->sync.seq > last_orig->sync.seq ||
+                    (req->cut->sync.seq == last_orig->sync.seq &&
+                     req->cut->sync.pre_seq > last_orig->sync.pre_seq)) {
+            if (slice->sync.last_any[HK_SYNC_VDM]) {
+               slice->sync.req_cdm_vdm_ta.cut =
+                  slice->sync.last_any[HK_SYNC_VDM];
+            } else if (head_vdm) {
+               hk_sync_dep_merge_prior(&slice->sync.req_cdm_vdm_ta,
+                                       head_vdm->sync.kind, UINT64_MAX);
+            }
+         } else if (req->cut == head_vdm || req->cut == head_pre) {
+            hk_sync_dep_merge_prior(&slice->sync.req_cdm_vdm_ta,
                                     req->cut->sync.kind, UINT64_MAX);
          }
       }
@@ -4163,6 +4352,8 @@ hk_render_pack_pre_cs_coalesce(
             merged.sync.vtx_vb |= s->sync.vtx_vb;
             merged.sync.vtx_ubo |= s->sync.vtx_ubo;
             merged.sync.vtx_indirect |= s->sync.vtx_indirect;
+            merged.sync.reads_images |= s->sync.reads_images;
+            merged.sync.writes_images |= s->sync.writes_images;
             merged.sync.xfer_img_bloom |= s->sync.xfer_img_bloom;
             for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
                hk_sync_dep_merge_prior(&merged.sync.dep[sq],
@@ -4172,6 +4363,9 @@ hk_render_pack_pre_cs_coalesce(
                                        s->sync.dep_ta[sq].prior,
                                        s->sync.dep_ta[sq].rpack_vdm_img_bloom);
             }
+            hk_sync_dep_merge_prior(&merged.sync.dep_cdm_vdm_ta,
+                                    s->sync.dep_cdm_vdm_ta.prior,
+                                    s->sync.dep_cdm_vdm_ta.rpack_vdm_img_bloom);
          }
          merged.sync.dep[HK_SYNC_CDM].cut =
             max_cut_old >= 0 ? &pre_cs[pre_map[max_cut_old]] : NULL;

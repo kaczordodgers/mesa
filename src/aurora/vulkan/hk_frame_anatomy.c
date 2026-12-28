@@ -76,7 +76,7 @@ struct hk_frame_anatomy_rec {
    char kind;            /* 'R' render, 'C' compute */
    bool barriers_known;
    uint16_t vdm_barrier, cdm_barrier;
-   uint64_t prior_vdm, prior_cdm;
+   uint64_t prior_vdm, prior_cdm, prior_vdm_ta;
    char text[HK_FA_TEXT_MAX];
 };
 
@@ -344,6 +344,8 @@ hk_fa_emit(struct hk_frame_anatomy *fa, struct hk_device *dev,
       if (rec->prior_vdm || rec->prior_cdm)
          fprintf(fa->file, " prior=v%" PRIu64 ",c%" PRIu64, rec->prior_vdm,
                  rec->prior_cdm);
+      if (rec->kind == 'C' && rec->prior_vdm_ta)
+         fprintf(fa->file, " ta=v%" PRIu64, rec->prior_vdm_ta);
    } else {
       fputs(" bar=?", fa->file);
    }
@@ -1513,7 +1515,7 @@ hk_frame_anatomy_note_barriers(struct hk_frame_anatomy_submit *s,
       rec->vdm_barrier = h->vdm_barrier;
       rec->cdm_barrier = h->cdm_barrier;
       rec->barriers_known = true;
-      rec->prior_vdm = rec->prior_cdm = 0;
+      rec->prior_vdm = rec->prior_cdm = rec->prior_vdm_ta = 0;
       if (rec->kind == 'R' &&
           h->size >= sizeof(struct drm_asahi_cmd_render_with_prior)) {
          const struct drm_asahi_cmd_render_with_prior *r = cmd;
@@ -1526,6 +1528,11 @@ hk_frame_anatomy_note_barriers(struct hk_frame_anatomy_submit *s,
          const struct drm_asahi_cmd_compute_with_prior *k = cmd;
          rec->prior_vdm = k->prior_vdm;
          rec->prior_cdm = k->prior_cdm;
+         if (!(k->legacy.flags & DRM_ASAHI_COMPUTE_G18_RESOURCES) &&
+             h->size == sizeof(struct drm_asahi_cmd_compute_with_ta_prior)) {
+            const struct drm_asahi_cmd_compute_with_ta_prior *kta = cmd;
+            rec->prior_vdm_ta = kta->prior_vdm_ta;
+         }
       }
    }
 }

@@ -4565,6 +4565,160 @@ test_bo_bind_multichunk_partial_failure(void)
    teardown_device_and_queue(&dev);
 }
 
+static void
+stream_compute_ta_prior(struct cmd_stream *cs, unsigned i,
+                        uint16_t vdm_barrier, uint64_t prior_vdm,
+                        uint64_t prior_vdm_ta)
+{
+   struct drm_asahi_cmd_compute_with_ta_prior c;
+   memset(&c, 0, sizeof(c));
+   c.base.legacy.cdm_ctrl_stream_base = 0x10000ull + i * 0x100ull;
+   c.base.legacy.cdm_ctrl_stream_end = 0x10080ull + i * 0x100ull;
+   c.base.prior_vdm = prior_vdm;
+   c.prior_vdm_ta = prior_vdm_ta;
+   struct drm_asahi_cmd_header hdr = {
+      .cmd_type = DRM_ASAHI_CMD_COMPUTE,
+      .size = sizeof(c),
+      .vdm_barrier = vdm_barrier,
+      .cdm_barrier = DRM_ASAHI_BARRIER_NONE,
+   };
+   assert(cs->size + sizeof(hdr) + sizeof(c) <= sizeof(cs->buf));
+   memcpy(cs->buf + cs->size, &hdr, sizeof(hdr));
+   cs->size += sizeof(hdr);
+   memcpy(cs->buf + cs->size, &c, sizeof(c));
+   cs->size += sizeof(c);
+}
+
+static void
+test_compute_ta_barriers(void)
+{
+   static_assert(sizeof(struct drm_asahi_cmd_compute_with_ta_prior) == 208,
+                 "compute TA prior payload size");
+   static_assert(
+      offsetof(struct drm_asahi_cmd_compute_with_ta_prior, prior_vdm_ta) == 200,
+      "compute prior_vdm_ta offset");
+
+   struct agx_device dev;
+   struct drm_aurora_queue_progress progress;
+   uint8_t ring_buf[TEST_RING_BYTES];
+   struct mock_kick_ctx m;
+   static struct cmd_stream cs;
+
+   setup_device_and_queue(&dev, &progress, ring_buf, &m);
+   m.info.size = sizeof(m.info);
+   m.info.feat_compat |= DRM_AURORA_FEAT_COMPUTE_RENDER_PRIOR;
+
+   /* Feature bit propagates through get_params only when kernel advertises it. */
+   struct drm_asahi_params_global params = {0};
+   assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
+          sizeof(params));
+   assert(!(params.features & DRM_ASAHI_FEATURE_COMPUTE_TA_BARRIERS));
+
+   m.info.feat_compat |= DRM_AURORA_FEAT_COMPUTE_TA_BARRIERS;
+   memset(&params, 0, sizeof(params));
+   assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
+          sizeof(params));
+   assert(params.features & DRM_ASAHI_FEATURE_COMPUTE_TA_BARRIERS);
+
+   /* Submit 1: two renders (ordinals 1..2) + four computes verifying:
+    * - C0: TA-only wait on R2 (prior_render=0, prior_render_ta=1)
+    * - C1: FS wait on R1 + TA wait on R2 (prior_render=2, prior_render_ta=1)
+    * - C2: FS wait on R2 + TA wait on R1 (redundant TA suppressed -> 0)
+    * - C3: FS wait on R2 + TA wait on R2 (equal TA suppressed -> 0) */
+   memset(&cs, 0, sizeof(cs));
+   stream_render(&cs, 0);
+   stream_render(&cs, 1);
+   stream_compute_ta_prior(&cs, 0, DRM_ASAHI_BARRIER_NONE, 0, 2);
+   stream_compute_ta_prior(&cs, 1, 1, 0, 2);
+   stream_compute_ta_prior(&cs, 2, 2, 0, 1);
+   stream_compute_ta_prior(&cs, 3, 2, 0, 2);
+   const uint32_t s1_start = dev.aurora_v2->queues[0].prod_bytes;
+   assert(submit_stream(&dev, &cs) == 0);
+   assert(dev.aurora_v2->queues[0].submitted_renders == 2);
+
+   uint32_t off = s1_start;
+   unsigned cidx = 0;
+   const uint64_t want_fs[4] = {0, 2, 1, 1};
+   const uint32_t want_ta[4] = {1, 1, 0, 0};
+   while (off < dev.aurora_v2->queues[0].prod_bytes) {
+      struct drm_aurora_pkt_hdr phdr;
+      mock_ring_copy(&m, off, &phdr, sizeof(phdr));
+      if (phdr.type == DRM_AURORA_PKT_COMPUTE) {
+         struct drm_aurora_pkt_compute pc;
+         mock_ring_copy(&m, off + sizeof(phdr), &pc, sizeof(pc));
+         assert(cidx < 4);
+         assert(pc.prior_render == want_fs[cidx]);
+         assert(pc.prior_render_ta == want_ta[cidx]);
+         cidx++;
+      }
+      off += phdr.size_bytes;
+   }
+   assert(cidx == 4);
+
+   /* Submit 2: cross-submit FS on ordinal 1 (dist 3 after R3) + intra-submit
+    * TA on ordinal 3 (dist 1), plus cross-submit TA-only on ordinal 2 (dist 2). */
+   memset(&cs, 0, sizeof(cs));
+   stream_render(&cs, 2); /* ordinal 3 */
+   stream_compute_ta_prior(&cs, 4, DRM_ASAHI_BARRIER_NONE, 1, 3);
+   stream_compute_ta_prior(&cs, 5, DRM_ASAHI_BARRIER_NONE, 0, 2);
+   const uint32_t s2_start = dev.aurora_v2->queues[0].prod_bytes;
+   assert(submit_stream(&dev, &cs) == 0);
+   assert(dev.aurora_v2->queues[0].submitted_renders == 3);
+
+   off = s2_start;
+   cidx = 0;
+   const uint64_t want_s2_fs[2] = {3, 0};
+   const uint32_t want_s2_ta[2] = {1, 2};
+   while (off < dev.aurora_v2->queues[0].prod_bytes) {
+      struct drm_aurora_pkt_hdr phdr;
+      mock_ring_copy(&m, off, &phdr, sizeof(phdr));
+      if (phdr.type == DRM_AURORA_PKT_COMPUTE) {
+         struct drm_aurora_pkt_compute pc;
+         mock_ring_copy(&m, off + sizeof(phdr), &pc, sizeof(pc));
+         assert(cidx < 2);
+         assert(pc.prior_render == want_s2_fs[cidx]);
+         assert(pc.prior_render_ta == want_s2_ta[cidx]);
+         cidx++;
+      }
+      off += phdr.size_bytes;
+   }
+   assert(cidx == 2);
+
+   /* Out-of-range prior_vdm_ta (> total_renders) fails with EINVAL and does
+    * not kick or advance ring prod_bytes. */
+   const uint32_t prod_before = dev.aurora_v2->queues[0].prod_bytes;
+   const unsigned kicks_before = m.kick_calls;
+   memset(&cs, 0, sizeof(cs));
+   stream_compute_ta_prior(&cs, 6, DRM_ASAHI_BARRIER_NONE, 0, 4);
+   errno = 0;
+   assert(submit_stream(&dev, &cs) == -1 && errno == EINVAL);
+   assert(dev.aurora_v2->queues[0].prod_bytes == prod_before);
+   assert(m.kick_calls == kicks_before);
+
+   /* Missing feature bit fails with EOPNOTSUPP without kicking. */
+   dev.aurora_v2->info.feat_compat &= ~DRM_AURORA_FEAT_COMPUTE_TA_BARRIERS;
+   memset(&cs, 0, sizeof(cs));
+   stream_compute_ta_prior(&cs, 7, DRM_ASAHI_BARRIER_NONE, 0, 3);
+   errno = 0;
+   assert(submit_stream(&dev, &cs) == -1 && errno == EOPNOTSUPP);
+   assert(dev.aurora_v2->queues[0].prod_bytes == prod_before);
+   assert(m.kick_calls == kicks_before);
+
+   /* ordinals_desynced fails closed to prior_render = 1, prior_render_ta = 0. */
+   dev.aurora_v2->info.feat_compat |= DRM_AURORA_FEAT_COMPUTE_TA_BARRIERS;
+   dev.aurora_v2->queues[0].ordinals_desynced = true;
+   const uint32_t s3_start = dev.aurora_v2->queues[0].prod_bytes;
+   assert(submit_stream(&dev, &cs) == 0);
+   struct drm_aurora_pkt_hdr phdr;
+   struct drm_aurora_pkt_compute pc;
+   mock_ring_copy(&m, s3_start, &phdr, sizeof(phdr));
+   mock_ring_copy(&m, s3_start + sizeof(phdr), &pc, sizeof(pc));
+   assert(phdr.type == DRM_AURORA_PKT_COMPUTE);
+   assert(pc.prior_render == 1 && pc.prior_render_ta == 0);
+
+   teardown_device_and_queue(&dev);
+}
+
 int
 main(void)
 {
@@ -4623,6 +4777,7 @@ main(void)
    test_cross_submit_disjoint_render_prior();
    test_unsupported_state_fastpath_gate();
    test_bo_bind_multichunk_partial_failure();
+   test_compute_ta_barriers();
    printf("ok\n");
    return 0;
 }

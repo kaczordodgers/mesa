@@ -12708,6 +12708,27 @@ hk_agx2_shader_uses_images(const struct hk_shader *s,
           s->b.info.uses_ray_traversal;
 }
 
+/* Record whether a compute launch can read or write any VkImage so submit-time
+ * CDM -> VDM.ta_stamp demotion (Case (b)) only fires on buffer-only CDM streams.
+ */
+static inline void
+hk_sync_note_cdm_shader_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                               const struct hk_shader *s,
+                               const struct hk_linked_shader *linked)
+{
+   if (cmd->in_meta || !s || s->info.stage != MESA_SHADER_COMPUTE ||
+       cmd->state.cs.descriptors.root.cs.trace_rays_addr != 0 ||
+       s->b.info.uses_ray_traversal) {
+      cs->sync.reads_images = true;
+      cs->sync.writes_images = true;
+      return;
+   }
+   if (hk_agx2_shader_uses_images(s, linked) || s->info.writes_texel_buffers)
+      cs->sync.reads_images = true;
+   if (s->info.writes_images || s->info.writes_texel_buffers)
+      cs->sync.writes_images = true;
+}
+
 /* Whether a dispatch is known at record time to launch nothing. */
 static inline bool
 hk_grid_is_empty_direct(struct agx_grid grid)
@@ -12723,6 +12744,8 @@ hk_dispatch_with_local_size(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 {
    if (agx_is_shader_empty(&s->b))
       return;
+
+   hk_sync_note_cdm_shader_images(cmd, cs, s, s->only_linked);
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    if (agx_chip_is_agx3d(dev->dev.chip)) {

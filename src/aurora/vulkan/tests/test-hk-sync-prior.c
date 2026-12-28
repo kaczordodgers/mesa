@@ -49,6 +49,13 @@ _Static_assert(offsetof(struct drm_asahi_cmd_compute_with_prior,
 _Static_assert(offsetof(struct drm_asahi_cmd_compute_with_prior,
                         intersection_default_control) == 192,
                "compute intersection default control");
+_Static_assert(sizeof(struct drm_asahi_cmd_compute_with_ta_prior) == 208,
+               "compute ta prior wire");
+_Static_assert(offsetof(struct drm_asahi_cmd_compute_with_ta_prior,
+                        prior_vdm_ta) == 200,
+               "compute prior vdm ta");
+_Static_assert(DRM_ASAHI_FEATURE_COMPUTE_TA_BARRIERS == (1ULL << 61),
+               "compute ta barriers feature bit");
 static unsigned tests, failures;
 static void *test_context;
 
@@ -21980,6 +21987,368 @@ test_agx2_aurora_v2_overlap(void)
      st.g17p_staged && ta_cover == 1 && ta_cover_at == 3);
 }
 
+static struct hk_queue *
+new_ta_queue(bool exact, bool ta_barriers)
+{
+   struct hk_queue *q = new_queue(exact);
+   q->sync.compute_ta_barriers = ta_barriers;
+   return q;
+}
+
+static struct hk_cs *
+add_render_ta(struct hk_cmd_buffer *c, bool has_fs, bool atts_exact,
+              bool gfx_mem)
+{
+   hk_sync_begin_rendering(c, false);
+   c->state.gfx.render.sync_atts_exact = atts_exact;
+   struct hk_cs *r = add(c, false);
+   r->sync.has_fs = has_fs;
+   if (gfx_mem)
+      hk_sync_note_memory_write(c, r);
+   hk_sync_end_rendering(c, false);
+   return r;
+}
+
+static void
+mem_bar_ta(struct hk_cmd_buffer *c, VkPipelineStageFlags2 src_stage,
+           VkAccessFlags2 src_access, VkPipelineStageFlags2 dst_stage,
+           VkAccessFlags2 dst_access)
+{
+   const VkMemoryBarrier2 mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = src_stage,
+      .srcAccessMask = src_access,
+      .dstStageMask = dst_stage,
+      .dstAccessMask = dst_access,
+   };
+   const VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &mb,
+   };
+   hk_sync_pipeline_barrier_info(c, &dep, true);
+}
+
+static void
+test_compute_ta_barriers(void)
+{
+   /* 1. Case (a) intra-submit: VERTEX_SHADER -> COMPUTE_SHADER emits TA-only
+    * wait when compute_ta_barriers is enabled, and degrades to full FS wait
+    * when disabled. */
+   {
+      struct hk_queue *q = new_ta_queue(true, true);
+      struct hk_cmd_buffer *cb = new_cmd();
+      add_render_ta(cb, true, true, false);
+      mem_bar_ta(cb, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_READ_BIT);
+      struct hk_cs *c1 = add(cb, true);
+      T("Case (a) intra-submit VS->CS resolves", submit(q, cb));
+      T("Case (a) intra-submit VS->CS uses TA-only wait",
+        c1->sync.resolved.ta_split &&
+           c1->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+           c1->sync.resolved.prior[HK_SYNC_VDM] == 0 &&
+           c1->sync.resolved.barrier_ta[HK_SYNC_VDM] == 1 &&
+           c1->sync.resolved.prior_ta[HK_SYNC_VDM] == 0);
+
+      struct hk_queue *q_off = new_ta_queue(true, false);
+      struct hk_cmd_buffer *cb_off = new_cmd();
+      add_render_ta(cb_off, true, true, false);
+      mem_bar_ta(cb_off, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_READ_BIT);
+      struct hk_cs *c_off = add(cb_off, true);
+      T("Case (a) without feature degrades cleanly to FS wait",
+        submit(q_off, cb_off) && !c_off->sync.resolved.ta_split &&
+           c_off->sync.resolved.barrier[HK_SYNC_VDM] == 1 &&
+           c_off->sync.resolved.prior[HK_SYNC_VDM] == 0 &&
+           c_off->sync.resolved.barrier_ta[HK_SYNC_VDM] == 1);
+   }
+
+   /* 2. Case (a) DX12 mixed stage: PRE_RASTERIZATION_SHADERS | COMPUTE ->
+    * COMPUTE keeps CDM wait on C0 while splitting VDM onto TA only. */
+   {
+      struct hk_queue *q = new_ta_queue(true, true);
+      struct hk_cmd_buffer *cb = new_cmd();
+      add_render_ta(cb, true, true, false);
+      add(cb, true);
+      mem_bar_ta(cb,
+                 VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_READ_BIT);
+      struct hk_cs *c1 = add(cb, true);
+      T("Case (a) mixed PRE_RASTER|CS->CS keeps CDM wait and TA-only VDM wait",
+        submit(q, cb) && c1->sync.resolved.ta_split &&
+           c1->sync.resolved.barrier[HK_SYNC_CDM] == 1 &&
+           c1->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+           c1->sync.resolved.prior[HK_SYNC_VDM] == 0 &&
+           c1->sync.resolved.barrier_ta[HK_SYNC_VDM] == 1 &&
+           c1->sync.resolved.prior_ta[HK_SYNC_VDM] == 0);
+   }
+
+   /* 3. Case (a) cross-submit: both barrier-in-submit-2 and tail-carry from
+    * submit-1 resolve prior_ta without raising FS wait. */
+   {
+      struct hk_queue *q1 = new_ta_queue(true, true);
+      struct hk_cmd_buffer *s1 = new_cmd();
+      add_render_ta(s1, true, true, false);
+      T("Case (a) cross-submit render submits", submit(q1, s1));
+
+      struct hk_cmd_buffer *s2 = new_cmd();
+      mem_bar_ta(s2, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_READ_BIT);
+      struct hk_cs *c1 = add(s2, true);
+      T("Case (a) cross-submit barrier in submit 2 uses prior_ta",
+        submit(q1, s2) && c1->sync.resolved.ta_split &&
+           c1->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+           c1->sync.resolved.prior[HK_SYNC_VDM] == 0 &&
+           c1->sync.resolved.barrier_ta[HK_SYNC_VDM] ==
+              DRM_ASAHI_BARRIER_NONE &&
+           c1->sync.resolved.prior_ta[HK_SYNC_VDM] == 1);
+
+      struct hk_queue *q2 = new_ta_queue(true, true);
+      struct hk_cmd_buffer *t1 = new_cmd();
+      add_render_ta(t1, true, true, false);
+      mem_bar_ta(t1, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_READ_BIT);
+      T("Case (a) cross-submit tail carry records tail_cdm_vdm_ta",
+        submit(q2, t1) && q2->sync.tail_cdm_vdm_ta == 1 &&
+           q2->sync.tail[util_logbase2(HK_SYNC_COMPUTE)][HK_SYNC_VDM] == 0);
+
+      struct hk_cmd_buffer *t2 = new_cmd();
+      struct hk_cs *c2 = add(t2, true);
+      T("Case (a) cross-submit tail carry consumed as prior_ta",
+        submit(q2, t2) && c2->sync.resolved.ta_split &&
+           c2->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+           c2->sync.resolved.prior[HK_SYNC_VDM] == 0 &&
+           c2->sync.resolved.barrier_ta[HK_SYNC_VDM] ==
+              DRM_ASAHI_BARRIER_NONE &&
+           c2->sync.resolved.prior_ta[HK_SYNC_VDM] == 1);
+   }
+
+   /* 4. Vulkan barrier chain preservation (intra-CB, cross-CB, through-compute
+    * to XFER/VDM, and CS->CS chain keeping TA-only overlap). */
+   {
+      struct hk_queue *q = new_ta_queue(true, true);
+      struct hk_cmd_buffer *cb = new_cmd();
+      add_render_ta(cb, true, true, false);
+      mem_bar_ta(cb, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                 VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_READ_BIT);
+      mem_bar_ta(cb, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, 0,
+                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_READ_BIT);
+      struct hk_cs *c1 = add(cb, true);
+      T("intra-CB COLOR->VS->CS chain preserves full FS wait",
+        submit(q, cb) && !c1->sync.resolved.ta_split &&
+           c1->sync.resolved.barrier[HK_SYNC_VDM] == 1 &&
+           c1->sync.resolved.prior[HK_SYNC_VDM] == 0);
+
+      struct hk_queue *qx = new_ta_queue(true, true);
+      struct hk_cmd_buffer *x1 = new_cmd();
+      add_render_ta(x1, true, true, false);
+      mem_bar_ta(x1, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                 VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_READ_BIT);
+      T("cross-CB COLOR->VS submits", submit(qx, x1));
+      struct hk_cmd_buffer *x2 = new_cmd();
+      mem_bar_ta(x2, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, 0,
+                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_READ_BIT);
+      struct hk_cs *cx = add(x2, true);
+      T("cross-CB COLOR->VS->CS chain preserves full FS wait",
+        submit(qx, x2) && !cx->sync.resolved.ta_split &&
+           cx->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+           cx->sync.resolved.prior[HK_SYNC_VDM] == 1);
+
+      struct hk_queue *qt = new_ta_queue(true, true);
+      struct hk_cmd_buffer *ct = new_cmd();
+      add_render_ta(ct, true, true, false);
+      mem_bar_ta(ct, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_READ_BIT);
+      mem_bar_ta(ct, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0,
+                 VK_PIPELINE_STAGE_2_COPY_BIT,
+                 VK_ACCESS_2_TRANSFER_READ_BIT);
+      ct->sync.kind_override = HK_SYNC_XFER;
+      struct hk_cs *xfer = add(ct, true);
+      ct->sync.kind_override = 0;
+      T("intra-CB VS->CS->COPY chain keeps transfer on full FS wait",
+        submit(qt, ct) && !xfer->sync.resolved.ta_split &&
+           xfer->sync.resolved.barrier[HK_SYNC_VDM] == 1);
+
+      struct hk_queue *qv = new_ta_queue(true, true);
+      struct hk_cmd_buffer *v1 = new_cmd();
+      add_render_ta(v1, true, true, false);
+      mem_bar_ta(v1, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_READ_BIT);
+      T("cross-CB VS->CS tail submits", submit(qv, v1));
+      struct hk_cmd_buffer *v2 = new_cmd();
+      mem_bar_ta(v2, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0,
+                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_READ_BIT);
+      struct hk_cs *r2 = add_render_ta(v2, true, true, false);
+      T("cross-CB VS->CS->FS chain keeps VDM render on full FS wait",
+        submit(qv, v2) &&
+           r2->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+           r2->sync.resolved.prior[HK_SYNC_VDM] == 1);
+
+      struct hk_queue *qc = new_ta_queue(true, true);
+      struct hk_cmd_buffer *cc = new_cmd();
+      add_render_ta(cc, true, true, false);
+      mem_bar_ta(cc, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_READ_BIT);
+      struct hk_cs *ca = add(cc, true);
+      mem_bar_ta(cc, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_READ_BIT);
+      struct hk_cs *cb2 = add(cc, true);
+      T("VS->CS->CS chain keeps both compute dispatches TA-only",
+        submit(qc, cc) && ca->sync.resolved.ta_split &&
+           ca->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+           ca->sync.resolved.barrier_ta[HK_SYNC_VDM] == 1 &&
+           cb2->sync.resolved.ta_split &&
+           cb2->sync.resolved.barrier[HK_SYNC_CDM] == 1 &&
+           cb2->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+           cb2->sync.resolved.prior[HK_SYNC_VDM] == 0 &&
+           cb2->sync.resolved.barrier_ta[HK_SYNC_VDM] == 1);
+   }
+
+   /* 5. Dual barrier: R1 FS + R2 TA emits both FS=1 and TA=2 without dropping
+    * the earlier FS wait. */
+   {
+      struct hk_queue *q = new_ta_queue(true, true);
+      struct hk_cmd_buffer *cb = new_cmd();
+      add_render_ta(cb, true, true, false);
+      mem_bar_ta(cb, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_READ_BIT);
+      add_render_ta(cb, true, true, false);
+      mem_bar_ta(cb, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_READ_BIT);
+      struct hk_cs *c1 = add(cb, true);
+      T("dual barrier keeps FS=1 and TA=2 simultaneously",
+        submit(q, cb) && c1->sync.resolved.ta_split &&
+           c1->sync.resolved.barrier[HK_SYNC_VDM] == 1 &&
+           c1->sync.resolved.prior[HK_SYNC_VDM] == 0 &&
+           c1->sync.resolved.barrier_ta[HK_SYNC_VDM] == 2 &&
+           c1->sync.resolved.prior_ta[HK_SYNC_VDM] == 0);
+   }
+
+   /* 6. Case (b) depth-only / no-FS render demotion (intra-submit &
+    * cross-submit). */
+   {
+      struct hk_queue *q = new_ta_queue(true, true);
+      struct hk_cmd_buffer *cb = new_cmd();
+      add_render_ta(cb, true, true, false);  /* R1: has_fs -> stays FS */
+      add_render_ta(cb, false, true, false); /* R2: no FS -> demotes to TA */
+      mem_bar_ta(cb, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                 VK_ACCESS_2_MEMORY_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_READ_BIT);
+      struct hk_cs *c1 = add(cb, true);
+      T("Case (b) intra-submit demotes R2 (!has_fs) while keeping R1 on FS",
+        submit(q, cb) && c1->sync.resolved.ta_split &&
+           c1->sync.resolved.barrier[HK_SYNC_VDM] == 1 &&
+           c1->sync.resolved.prior[HK_SYNC_VDM] == 0 &&
+           c1->sync.resolved.barrier_ta[HK_SYNC_VDM] == 2 &&
+           c1->sync.resolved.prior_ta[HK_SYNC_VDM] == 0);
+
+      struct hk_queue *q1 = new_ta_queue(true, true);
+      struct hk_cmd_buffer *cb1 = new_cmd();
+      add_render_ta(cb1, false, true, false);
+      mem_bar_ta(cb1, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                 VK_ACCESS_2_MEMORY_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_READ_BIT);
+      struct hk_cs *c_single = add(cb1, true);
+      T("Case (b) single no-FS render demotes fully to TA-only",
+        submit(q1, cb1) && c_single->sync.resolved.ta_split &&
+           c_single->sync.resolved.barrier[HK_SYNC_VDM] ==
+              DRM_ASAHI_BARRIER_NONE &&
+           c_single->sync.resolved.prior[HK_SYNC_VDM] == 0 &&
+           c_single->sync.resolved.barrier_ta[HK_SYNC_VDM] == 1 &&
+           c_single->sync.resolved.prior_ta[HK_SYNC_VDM] == 0);
+
+      struct hk_queue *qx = new_ta_queue(true, true);
+      struct hk_cmd_buffer *sx1 = new_cmd();
+      add_render_ta(sx1, true, true, false);
+      add_render_ta(sx1, false, true, false);
+      T("Case (b) cross-submit renders submit", submit(qx, sx1));
+      struct hk_cmd_buffer *sx2 = new_cmd();
+      mem_bar_ta(sx2, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                 VK_ACCESS_2_MEMORY_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_READ_BIT);
+      struct hk_cs *cx = add(sx2, true);
+      T("Case (b) cross-submit demotes R2 to prior_ta=2 while keeping prior=1",
+        submit(qx, sx2) && cx->sync.resolved.ta_split &&
+           cx->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+           cx->sync.resolved.prior[HK_SYNC_VDM] == 1 &&
+           cx->sync.resolved.barrier_ta[HK_SYNC_VDM] ==
+              DRM_ASAHI_BARRIER_NONE &&
+           cx->sync.resolved.prior_ta[HK_SYNC_VDM] == 2);
+   }
+
+   /* 7. Fail-closed rejections: every unsafe Case (a) or Case (b) condition
+    * must preserve full FS waiting (ta_split == false, barrier[VDM] == 1). */
+   for (unsigned neg = 0; neg < 10; ++neg) {
+      struct hk_queue *q = new_ta_queue(true, neg != 9);
+      struct hk_cmd_buffer *cb = new_cmd();
+      const bool has_fs = (neg == 2 || neg == 6 || neg == 7 || neg == 8);
+      const bool exact = (neg != 5);
+      const bool gfx_mem = (neg == 3);
+      struct hk_cs *r1 = add_render_ta(cb, has_fs, exact, gfx_mem);
+      if (neg == 4)
+         r1->sync.alias_image_render = true;
+
+      VkPipelineStageFlags2 src_stage = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
+      VkAccessFlags2 src_access = VK_ACCESS_2_MEMORY_WRITE_BIT;
+      if (neg == 6) {
+         src_stage = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+         src_access = VK_ACCESS_2_SHADER_WRITE_BIT;
+      } else if (neg == 7) {
+         src_stage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+         src_access = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+      } else if (neg == 8) {
+         src_stage = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
+         src_access = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+      }
+      mem_bar_ta(cb, src_stage, src_access,
+                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_READ_BIT);
+      struct hk_cs *c1 = add(cb, true);
+      if (neg == 0)
+         c1->sync.reads_images = true;
+      else if (neg == 1)
+         c1->sync.writes_images = true;
+
+      T("compute TA fail-closed negative preserves full FS wait",
+        submit(q, cb) && !c1->sync.resolved.ta_split &&
+           c1->sync.resolved.barrier[HK_SYNC_VDM] == 1 &&
+           c1->sync.resolved.prior[HK_SYNC_VDM] == 0);
+   }
+}
+
 int
 main(void)
 {
@@ -24071,6 +24440,7 @@ main(void)
    test_vulkan_stage_access_narrowing();
    test_xfer_render_ta_split();
    test_agx2_aurora_v2_overlap();
+   test_compute_ta_barriers();
    printf("RESULT checks=%u failures=%u\n", tests, failures);
    ralloc_free(test_context);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;

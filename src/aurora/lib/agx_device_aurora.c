@@ -396,6 +396,8 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
       f |= DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH;
    if (info.feat_compat & DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH_WIDE)
       f |= DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH_WIDE;
+   if (info.feat_compat & DRM_AURORA_FEAT_COMPUTE_TA_BARRIERS)
+      f |= DRM_ASAHI_FEATURE_COMPUTE_TA_BARRIERS;
    p->features = f;
 
    return sizeof(*p);
@@ -1922,7 +1924,7 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             kick_no_query_access = false;
          pkt.body.compute_flags = cflags;
 
-         uint64_t prior_vdm = 0, prior_cdm = 0;
+         uint64_t prior_vdm = 0, prior_cdm = 0, prior_vdm_ta = 0;
          if (hdr.size >=
              offsetof(struct drm_asahi_cmd_compute_with_prior, prior_cdm) +
                 sizeof(uint64_t)) {
@@ -1932,9 +1934,43 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             prior_vdm = cp.prior_vdm;
             prior_cdm = cp.prior_cdm;
          }
+         if (!(c.flags & DRM_ASAHI_COMPUTE_G18_RESOURCES) &&
+             hdr.size == sizeof(struct drm_asahi_cmd_compute_with_ta_prior)) {
+            memcpy(&prior_vdm_ta,
+                   ptr + offsetof(struct drm_asahi_cmd_compute_with_ta_prior,
+                                  prior_vdm_ta),
+                   sizeof(prior_vdm_ta));
+         }
          pkt.body.prior_render = agx_aurora_v2_prior_render(
             st->info.feat_compat, q->submitted_renders, !q->ordinals_desynced,
             renders, hdr.vdm_barrier, prior_vdm);
+         if (prior_vdm_ta != 0) {
+            if (!(st->info.feat_compat &
+                  DRM_AURORA_FEAT_COMPUTE_TA_BARRIERS)) {
+               errno = EOPNOTSUPP;
+               ret = -1;
+               break;
+            }
+            if (q->ordinals_desynced) {
+               /* Ordinal tracking lost after a partial kick failure: fall back
+                * to waiting on the latest render's full completion. */
+               pkt.body.prior_render = 1;
+               pkt.body.prior_render_ta = 0;
+            } else {
+               const uint64_t total_renders =
+                  q->submitted_renders + (uint64_t)renders;
+               if (prior_vdm_ta > total_renders) {
+                  errno = EINVAL;
+                  ret = -1;
+                  break;
+               }
+               const uint64_t ta_dist =
+                  MIN2(total_renders - prior_vdm_ta + 1, (uint64_t)UINT32_MAX);
+               if (pkt.body.prior_render == 0 ||
+                   ta_dist < pkt.body.prior_render)
+                  pkt.body.prior_render_ta = (uint32_t)ta_dist;
+            }
+         }
          if (dev->compute_placement) {
             pkt.body.compute_flags |=
                (c.flags & AGX_PLACEMENT_LIGHT) ? DRM_AURORA_COMPUTE_COST_LIGHT :

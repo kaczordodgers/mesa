@@ -8711,6 +8711,12 @@ hk_emit_fused_compute_dispatch_agx2(struct hk_device *dev, struct hk_cs *cs,
    cs->overlap_precomp_end = NULL;
    cs->stats.cmds++;
    cs->sync.cdm_pure_opt_img_poisoned = true;
+   if (hk_agx2_shader_uses_images(s, linked) || s->info.writes_texel_buffers ||
+       s->b.info.uses_ray_traversal)
+      cs->sync.reads_images = true;
+   if (s->info.writes_images || s->info.writes_texel_buffers ||
+       s->b.info.uses_ray_traversal)
+      cs->sync.writes_images = true;
    cs->stats.calls++;
    cs->stats.flushes++;
    cs->pack_dispatches++;
@@ -9219,6 +9225,12 @@ hk_emit_fused_compute_dispatch(struct hk_device *dev, struct hk_cs *cs,
    cs->overlap_precomp_end = NULL;
    cs->stats.cmds++;
    cs->sync.cdm_pure_opt_img_poisoned = true;
+   if (hk_agx2_shader_uses_images(s, linked) || s->info.writes_texel_buffers ||
+       s->b.info.uses_ray_traversal)
+      cs->sync.reads_images = true;
+   if (s->info.writes_images || s->info.writes_texel_buffers ||
+       s->b.info.uses_ray_traversal)
+      cs->sync.writes_images = true;
    cs->stats.calls++;
    if (is_g18)
       cs->stats.flushes++;
@@ -12352,6 +12364,7 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
                              ? UINT64_MAX : cs->pack_static_work + work;
    cs->pack_dispatches++;
    cs->stats.cmds++;
+   hk_sync_note_cdm_shader_images(cmd, cs, fast->s, fast->linked);
    if (!cmd->m5_rt_capture && fast->writes_optimal_images_only &&
        fast->writes_img_dims != 0) {
       cs->sync.cdm_pure_opt_img_cmds++;
@@ -12571,8 +12584,11 @@ hk_cmd_dispatch_rays(struct hk_cmd_buffer *cmd, struct hk_api_shader *shader,
       cmd->state.cs.cdm_dirty_img_bloom = UINT64_MAX;
    }
    dispatch(cmd, grid);
-   if (!cmd->m5_rt_capture && cmd->current_cs.cs)
+   if (!cmd->m5_rt_capture && cmd->current_cs.cs) {
+      cmd->current_cs.cs->sync.reads_images = true;
+      cmd->current_cs.cs->sync.writes_images = true;
       hk_cs_note_bda_access(cmd, cmd->current_cs.cs, true);
+   }
 
    cmd->state.conditional.active = conditional_active;
 

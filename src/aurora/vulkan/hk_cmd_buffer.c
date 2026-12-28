@@ -3460,6 +3460,9 @@ hk_cmd_buffer_finalize_submit_flags(struct hk_cmd_buffer *cmd)
               (dev->gen1_native_rq && hk_gen1_rq_resources(&dev->dev)));
    const bool has_g18_compute_res =
       dev && agx_g18_compute_resources(&dev->dev);
+   const bool has_compute_ta_barriers =
+      dev && !has_g18_compute_res &&
+      (dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_TA_BARRIERS) != 0;
    const bool has_g18_render_res =
       dev && agx_g18_graphics_scratch(&dev->dev);
    const bool has_render_res =
@@ -3524,8 +3527,11 @@ hk_cmd_buffer_finalize_submit_flags(struct hk_cmd_buffer *cmd)
             summary.has_bare_cdm_carrier = true;
          summary.est_payload_bytes +=
             sizeof(struct drm_asahi_cmd_header) +
-            (has_g18_compute_res ? sizeof(struct drm_asahi_cmd_compute_g18)
-                                 : sizeof(struct drm_asahi_cmd_compute_with_prior));
+            (has_g18_compute_res
+                ? sizeof(struct drm_asahi_cmd_compute_g18)
+                : (has_compute_ta_barriers
+                      ? sizeof(struct drm_asahi_cmd_compute_with_ta_prior)
+                      : sizeof(struct drm_asahi_cmd_compute_with_prior)));
          if (native_attachments) {
             summary.est_payload_bytes +=
                sizeof(struct drm_asahi_cmd_header) +

@@ -816,6 +816,12 @@ struct hk_sync_vdm_att {
    bool atts_exact;
    /* The render was of kind HK_SYNC_GFX_MEM when it was submitted. */
    bool writes_memory;
+   /* The render ran a real (non-null) fragment shader or meta fragment pass. */
+   bool has_fs;
+   /* Safe for a buffer-only compute stream to wait on this render's TA stage
+    * alone: no fragment shader, no external memory writes, exact attachments,
+    * no queries/timestamps/aliases/transitions. */
+   bool ta_demote_safe;
    struct hk_sync_att_list written_atts;
 };
 
@@ -869,8 +875,18 @@ struct hk_sync_stream {
     * memory had no buffer binding at record time. Upgraded to HK_SYNC_GFX_MEM
     * at submit if hk_device::buffer_alias_mem_gen advanced since recording. */
    bool alias_image_render;
+   /* Render stream executed a non-null fragment shader (or meta/transfer
+    * fragment work). */
+   bool has_fs;
+   /* Compute stream reads or writes any VkImage (or conservatively could via
+    * ray traversal, transfer, or meta work). */
+   bool reads_images;
+   bool writes_images;
 
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
+   /* For a compute stream: direct VDM dependency recorded by a TA-only
+    * graphics->compute barrier (e.g. VERTEX_SHADER -> COMPUTE_SHADER). */
+   struct hk_sync_dep dep_cdm_vdm_ta;
 
    /* For a render: what its vertex (tiling) half needs, a subset of dep
     * without the fragment-only requirements (HK_SYNC_GFX_FRAG). Tile
@@ -1215,6 +1231,11 @@ struct hk_sync_state {
     * (hk_sync_stream::vtx_indirect), kept separate from HK_SYNC_GFX_INDIRECT
     * (which tracks ALL_GRAPHICS -> indirect compute dispatch chains). */
    struct hk_sync_dep req_vtx_indirect[HK_SYNC_NUM_SQ];
+   /* Direct VDM TA-only requirement for compute streams from barriers whose
+    * graphics source scope is strictly pre-raster/vertex-input (e.g.
+    * VERTEX_SHADER -> COMPUTE_SHADER). Chained VDM writers and CDM writers
+    * stay in req[HK_SYNC_IDX_COMPUTE]. */
+   struct hk_sync_dep req_cdm_vdm_ta;
 
    /* A self-dependency has both scopes inside the current pass instance.
     * Software graphics stages execute on CDM, so it must order those streams
@@ -1575,6 +1596,9 @@ struct hk_sync_queue {
    /* Tiling that names any render waits for the previous render of the queue
     * (agx_aurora_v2_tiling_waits_previous()). */
    bool ta_waits_previous;
+   /* Kernel accepts prior_vdm_ta on compute commands
+    * (DRM_ASAHI_FEATURE_COMPUTE_TA_BARRIERS) and exact priors are active. */
+   bool compute_ta_barriers;
 
    uint32_t recent_next, recent_count;
    uint32_t recent_vdm_att_next, recent_vdm_att_count;
@@ -1600,6 +1624,7 @@ struct hk_sync_queue {
    uint64_t last_absolute[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
    uint64_t tail[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
    uint64_t tail_vtx_indirect[HK_SYNC_NUM_SQ];
+   uint64_t tail_cdm_vdm_ta;
    uint64_t tail_buf_mem_linear_img[HK_SYNC_NUM_SQ];
    uint64_t last_heap_slot[HK_HEAP_SLOTS][HK_SYNC_NUM_SQ];
    /* G17P: the largest render ordinal known to have finished before the tiling
@@ -2514,6 +2539,7 @@ struct hk_sync_vdm_pre_state {
    uint64_t last_abs[HK_SYNC_NUM_KINDS];
    uint64_t tail[HK_SYNC_NUM_KINDS];
    uint64_t tail_vtx_indirect;
+   uint64_t tail_cdm_vdm_ta;
    uint64_t tail_buf_mem_linear_img;
    uint64_t heap_slot[HK_HEAP_SLOTS];
    uint64_t recent_vdm_att_evicted;
@@ -2528,6 +2554,7 @@ hk_sync_capture_vdm_pre_state(const struct hk_sync_queue *q,
       out->tail[k] = q->tail[k][HK_SYNC_VDM];
    }
    out->tail_vtx_indirect = q->tail_vtx_indirect[HK_SYNC_VDM];
+   out->tail_cdm_vdm_ta = q->tail_cdm_vdm_ta;
    out->tail_buf_mem_linear_img = q->tail_buf_mem_linear_img[HK_SYNC_VDM];
    for (unsigned hs = 0; hs < HK_HEAP_SLOTS; ++hs)
       out->heap_slot[hs] = q->last_heap_slot[hs][HK_SYNC_VDM];
