@@ -13,6 +13,7 @@
  * scope has it too, as COMPUTE_SHADER comes after DRAW_INDIRECT, but the driver
  * lets it overlap on purpose (HK_SYNC_GFX_INDIRECT).
  */
+#include "agx3_cmdstream.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 
@@ -640,6 +641,96 @@ create_ray_pipeline(void)
    PROC(DestroyShaderModule)(device, stage.module, NULL);
 }
 
+static void
+check_g15_pending_indirect_ro_shadow(void)
+{
+   if (!agx_chip_indirect_geometry_flush(dev->dev.chip) ||
+       !dev->host_alias.dynamic)
+      return;
+
+   VkEvent ev;
+   const VkEventCreateInfo eci = {.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
+   CHECK(PROC(CreateEvent)(device, &eci, NULL, &ev) == VK_SUCCESS);
+
+   VkCommandBuffer cb;
+   const VkCommandBufferAllocateInfo cai = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = pool,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1,
+   };
+   CHECK(PROC(AllocateCommandBuffers)(device, &cai, &cb) == VK_SUCCESS);
+   const VkCommandBufferBeginInfo bi = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   CHECK(PROC(BeginCommandBuffer)(cb, &bi) == VK_SUCCESS);
+
+   PROC(CmdBindPipeline)(cb, VK_PIPELINE_BIND_POINT_COMPUTE, compute_pipeline);
+   PROC(CmdPushConstants)(cb, layout, PUSH_STAGE, 0, sizeof(address), &address);
+   PROC(CmdDispatchIndirect)(cb, buffer, 0);
+
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+   struct hk_cs *cs = cmd->current_cs.cs;
+   CHECK(cs && cs->pending_indirect.size > 0);
+   CHECK(p_atomic_read(&dev->alias_live) == 0);
+
+   const VkMemoryBarrier2 ev_bar = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+   };
+   const VkDependencyInfo ev_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &ev_bar,
+   };
+   PROC(CmdSetEvent2)(cb, ev, &ev_dep);
+   CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+
+   /* hk_CmdSetEvent2() flushes pending_indirect and must record an
+    * HK_ALIAS_SITE_RO_SHADOW patch site for the BDA-writing indirect launch
+    * so hk_submit_patch_ro_shadow_sites() upgrades the barrier to
+    * dev->host_alias.flush_word (0x600215fe on G15). */
+   const uint32_t *site_word = NULL;
+   unsigned ro_sites = 0;
+   util_dynarray_foreach(&cmd->alias_sites, struct hk_alias_site, site) {
+      if (site->flags & HK_ALIAS_SITE_RO_SHADOW) {
+         site_word = site->word;
+         ro_sites++;
+      }
+   }
+   struct vk_command_buffer *cmds[] = {&cmd->vk};
+   hk_submit_patch_ro_shadow_sites(dev, cmds, 1);
+
+   const bool ok =
+      ro_sites > 0 && site_word &&
+      agx3_cmdstream_load_le32((const uint8_t *)site_word) ==
+         dev->host_alias.flush_word;
+   if (!ok) {
+      const uint32_t last_site_word =
+         cmd->alias_sites.size
+            ? agx3_cmdstream_load_le32(
+                 (const uint8_t *)util_dynarray_top_ptr(&cmd->alias_sites,
+                                                        struct hk_alias_site)
+                    ->word)
+            : 0;
+      fprintf(stderr,
+              "FAIL g15 pending_indirect -> SetEvent2: alias_sites=%zu ro_sites=%u word=0x%08x (want 0x%08x)\n",
+              util_dynarray_num_elements(&cmd->alias_sites,
+                                         struct hk_alias_site),
+              ro_sites, last_site_word, dev->host_alias.flush_word);
+      failed = true;
+   } else {
+      printf("ok   g15 pending_indirect -> SetEvent2 RO-shadow patch site (word=0x%08x)\n",
+             agx3_cmdstream_load_le32((const uint8_t *)site_word));
+   }
+
+   PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   PROC(DestroyEvent)(device, ev, NULL);
+}
+
 int
 main(void)
 {
@@ -728,6 +819,7 @@ main(void)
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
       .pNext = &f12,
       .features.fragmentStoresAndAtomics = VK_TRUE,
+      .features.sparseBinding = VK_TRUE,
    };
    static const char *const extensions[] = {
       VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME,
@@ -784,6 +876,7 @@ main(void)
    printf("%s\n", agx_chip_name(dev->dev.chip));
    for (unsigned i = 0; i < ARRAY_SIZE(tests); ++i)
       check(&tests[i]);
+   check_g15_pending_indirect_ro_shadow();
 
    PROC(DestroyPipeline)(device, render_pipeline, NULL);
    PROC(DestroyPipeline)(device, compute_pipeline, NULL);
