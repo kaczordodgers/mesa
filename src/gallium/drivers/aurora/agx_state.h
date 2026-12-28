@@ -1405,6 +1405,11 @@ struct agx_context {
 
    /* Queue handle */
    uint32_t queue_id, virt_ring_idx;
+
+   /* Updates of index buffers for which agx_realign_indices_gpu() still leaves
+    * the indices to the CPU, because an earlier one had too many draws. */
+   uint32_t index_realign_skip;
+
    /* This context in agx_bo::user. Never reused on the screen, and known before
     * the queue is. */
    uint64_t bo_user;

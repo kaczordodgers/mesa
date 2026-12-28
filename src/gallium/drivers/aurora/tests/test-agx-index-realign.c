@@ -40,8 +40,9 @@
 
 #define INDICES 2048
 
-/* agx_state.c: AGX_MAX_GPU_INDEX_REALIGNS */
+/* agx_state.c: AGX_MAX_GPU_INDEX_REALIGNS, AGX_GPU_INDEX_REALIGN_SKIPS */
 #define MAX_COPIES 16
+#define SKIPS      64
 
 static bool gpu_busy;
 static unsigned cpu_waits;
@@ -166,6 +167,33 @@ update_in_flight(struct pipe_context *pipe, struct pipe_resource *ib)
    return ctx;
 }
 
+/* Update the buffer in flight and draw count times from odd indices. Compare
+ * the waits after the first draw and after all of them.
+ */
+static bool
+odd_draws(struct pipe_context *pipe, struct pipe_resource *ib, unsigned count,
+          unsigned first_waits, unsigned all_waits)
+{
+   update_in_flight(pipe, ib);
+   draw(pipe, ib, 1);
+   driver(pipe);
+   const unsigned first = cpu_waits;
+
+   for (unsigned i = 1; i < count; ++i)
+      draw(pipe, ib, 4 * i + 1);
+   struct agx_context *ctx = driver(pipe);
+   CHECK(ctx->batch && ctx->batch->draws == count);
+
+   if (first == first_waits && cpu_waits == all_waits)
+      return true;
+
+   fprintf(stderr,
+           "%u odd draws after an update: %u waits at the first draw and %u in "
+           "all, expected %u and %u\n",
+           count, first, cpu_waits, first_waits, all_waits);
+   return false;
+}
+
 int
 main(void)
 {
@@ -275,20 +303,31 @@ main(void)
    /* The vertex stage waits for the copy */
    CHECK(ctx->batch->vtx_needs_compute_barrier);
 
-   /* Many such draws wait once instead of one compute pass each. */
-   ctx = update_in_flight(pipe, ib);
-   for (unsigned i = 0; i < MAX_COPIES; ++i)
-      draw(pipe, ib, 4 * i + 1);
-   ctx = driver(pipe);
-   CHECK(!cpu_waits);
-   CHECK(ctx->batch && ctx->batch->draws == MAX_COPIES);
-   for (unsigned i = 0; i < MAX_COPIES; ++i)
-      draw(pipe, ib, 4 * i + 3);
-   ctx = driver(pipe);
-   CHECK(cpu_waits == (native ? 1 : 0));
-   CHECK(ctx->batch && ctx->batch->draws == 2 * MAX_COPIES);
+   /* Up to the limit no update waits. */
+   unsigned failures = 0;
+   for (unsigned u = 0; u < 3; ++u)
+      failures += !odd_draws(pipe, ib, MAX_COPIES, 0, 0);
+
+   /* Above it, the first update makes the copies and then waits. The next ones
+    * wait at their first draw, without copies. After them the GPU gets another
+    * try, and an update with few draws does not wait.
+    */
+   static const unsigned above[] = {MAX_COPIES + 1, 40};
+   for (unsigned i = 0; i < ARRAY_SIZE(above); ++i) {
+      failures += !odd_draws(pipe, ib, above[i], 0, native);
+      for (unsigned u = 0; u < SKIPS; ++u) {
+         if (!odd_draws(pipe, ib, above[i], native, native)) {
+            failures++;
+            break;
+         }
+      }
+      failures += !odd_draws(pipe, ib, 1, 0, 0);
+   }
+   if (failures)
+      return 1;
 
    /* Without a writer, the CPU reads the indices as before. */
+   ctx = driver(pipe);
    gpu_busy = false;
    agx_sync_all(ctx, "test");
    gpu_busy = true;

@@ -23993,9 +23993,12 @@ agx_draw_vbo_repeat(struct agx_context *ctx, const struct pipe_draw_info *info,
  * batch, and so for the frame that still reads the old indices.
  *
  * Each of these draws costs a compute pass, so after a number of them for one
- * writer let the CPU wait once and read all the others.
+ * writer let the CPU wait once and read all the others. The passes were wasted
+ * then, and the next update probably has as many draws. So let the CPU wait at
+ * the first draw of the next updates, and try the GPU again after them.
  */
-#define AGX_MAX_GPU_INDEX_REALIGNS 16
+#define AGX_MAX_GPU_INDEX_REALIGNS  16
+#define AGX_GPU_INDEX_REALIGN_SKIPS 64
 
 static struct pipe_resource *
 agx_realign_indices_gpu(struct agx_context *ctx, struct pipe_resource *source,
@@ -24006,11 +24009,21 @@ agx_realign_indices_gpu(struct agx_context *ctx, struct pipe_resource *source,
    struct agx_batch *writer = agx_writer_get(ctx, handle);
 
    /* Polling retires a finished writer, and then the CPU can read. */
-   if (!writer || writer->index_realigns >= AGX_MAX_GPU_INDEX_REALIGNS ||
-       agx_poll_batch(ctx, writer) ||
+   if (!writer || agx_poll_batch(ctx, writer) ||
        !agx_precomp_launchable(ctx, LIBAGX_COPY_UINT4) ||
        !agx_precomp_launchable(ctx, LIBAGX_COPY_UCHAR))
       return NULL;
+
+   /* The CPU waits for the writer now, so this counts once per update. */
+   if (ctx->index_realign_skip) {
+      ctx->index_realign_skip--;
+      return NULL;
+   }
+
+   if (writer->index_realigns >= AGX_MAX_GPU_INDEX_REALIGNS) {
+      ctx->index_realign_skip = AGX_GPU_INDEX_REALIGN_SKIPS;
+      return NULL;
+   }
 
    struct pipe_resource *aligned = pipe_buffer_create(
       pctx->screen, PIPE_BIND_INDEX_BUFFER, PIPE_USAGE_DEFAULT, size);
