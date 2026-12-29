@@ -1096,6 +1096,7 @@ if with_tests
          'test/test-agx3-half-shift-left.cpp',
          'test/test-preamble-half-exports.cpp',
          'test/test-preamble-half-loop-operands.cpp',
+         'test/test-agx3-half-subtract.cpp',
          'test/test-demote-early-kill.cpp',
          'test/test-hoist-demotes.cpp',
          'test/test-preamble-half-word-exports.cpp',
