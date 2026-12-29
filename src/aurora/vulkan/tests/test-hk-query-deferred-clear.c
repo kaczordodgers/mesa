@@ -4867,6 +4867,75 @@ test_coalesce_deferred_clear_vdms(void)
       assert(list_first_entry(&cmd.control_streams, struct hk_cs, node) == v0);
    }
 
+   /* A pass takes a clear under VK_IMAGE_LAYOUT_GENERAL whose fill waits on a
+    * kept clear VDM, while hk_CmdBeginRendering() coalesces that VDM with
+    * another one. The fill must wait on the coalesced VDM, not on the recycled
+    * hk_cs, which is likely the stream of the fill itself by then. */
+   reset_coalesce_cmd(&cmd, &pool);
+   {
+      struct hk_image c0 = make_clear_test_image(
+         &mem, 0x10000000ULL, 0x400000ULL, 1024, 1024,
+         VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
+         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0,
+         1, 1);
+      c0.planes[0].layout.format = PIPE_FORMAT_R8G8B8A8_UNORM;
+      c0.planes[0].layout.depth_px = 1;
+      compress_clear_test_image(&c0);
+      struct hk_image c1 = c0;
+      c1.planes[0].addr = 0x11000000ULL;
+      struct hk_image rt = make_clear_test_image(
+         &mem, 0x12000000ULL, 0x400000ULL, 128, 128, VK_FORMAT_R8G8B8A8_UNORM,
+         VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, 1,
+         1);
+      rt.va_bind_tracked = true;
+      rt.planes[0].layout.format = PIPE_FORMAT_R8G8B8A8_UNORM;
+      rt.planes[0].layout.depth_px = 1;
+      rt.planes[0].layout.layer_stride_B = rt.planes[0].layout.size_B;
+      struct hk_image_view rt_view = make_clear_test_view(
+         &rt, VK_IMAGE_VIEW_TYPE_2D, rt.vk.format, VK_IMAGE_ASPECT_COLOR_BIT,
+         0, 0);
+      rt_view.vk.extent = rt.vk.extent;
+
+      /* vkCmdClearColorImage() clears do not stay deferred across a pass. */
+      push_deferred_clear_vdm(&cmd, &c0, VK_IMAGE_ASPECT_COLOR_BIT,
+                              VK_FORMAT_R8G8B8A8_UNORM, false);
+      struct hk_cs *v1 =
+         push_deferred_clear_vdm(&cmd, &c1, VK_IMAGE_ASPECT_COLOR_BIT,
+                                 VK_FORMAT_R8G8B8A8_UNORM, false);
+      cmd.state.deferred_clear[cmd.state.deferred_clear_count++] =
+         (struct hk_deferred_clear){
+            .image = &rt,
+            .aspects = VK_IMAGE_ASPECT_COLOR_BIT,
+            .format = rt.vk.format,
+            .from_gfx = true,
+            .non_att_visible = true,
+            .gfx_dep[HK_SYNC_VDM].cut = v1,
+         };
+
+      const VkRenderingAttachmentInfo att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = hk_image_view_to_handle(&rt_view),
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingInfo rp = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {.extent = {128, 128}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &att,
+      };
+      hk_CmdBeginRendering(hk_cmd_buffer_to_handle(&cmd), &rp);
+      cmd.sync.in_pass = false;
+
+      assert(mock_coalesce_count == 1);
+      assert(mock_coalesce_recs[0].color_count == 2);
+      assert(fill_count + fast_clear_count == 1);
+      assert(last_fill_cs->sync.dep[HK_SYNC_VDM].cut ==
+             mock_coalesce_recs[0].cs);
+   }
+
    mock_coalesce_render = false;
    reset_coalesce_cmd(&cmd, &pool);
    util_dynarray_fini(&cmd.sync_pass_records);
