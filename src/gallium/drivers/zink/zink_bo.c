@@ -146,7 +146,6 @@ bo_destroy(struct zink_screen *screen, struct zink_bo *bo)
 
    if (!bo->u.real.is_user_ptr && bo->u.real.cpu_ptr) {
       bo->u.real.map_count = 1;
-      bo->u.real.cpu_ptr = NULL;
       zink_bo_unmap(screen, bo);
    }
 
@@ -781,17 +780,19 @@ zink_bo_unmap(struct zink_screen *screen, struct zink_bo *bo)
 
       zink_bo_lock_mem(real);
       void *cpu_ptr = real->u.real.cpu_ptr;
-      p_atomic_set(&real->u.real.cpu_ptr, NULL);
+      if (cpu_ptr) {
+         p_atomic_set(&real->u.real.cpu_ptr, NULL);
 
-      if (p_atomic_read(&real->u.real.map_count) == 0) {
-         if (unlikely(zink_debug & ZINK_DEBUG_MAP)) {
-            p_atomic_add(&screen->mapped_vram, -real->base.size);
-            mesa_loge("UNMAP(%"PRIu64") TOTAL(%"PRIu64")", real->base.size, screen->mapped_vram);
+         if (p_atomic_read(&real->u.real.map_count) == 0) {
+            if (unlikely(zink_debug & ZINK_DEBUG_MAP)) {
+               p_atomic_add(&screen->mapped_vram, -real->base.size);
+               mesa_loge("UNMAP(%"PRIu64") TOTAL(%"PRIu64")", real->base.size, screen->mapped_vram);
+            }
+
+            VKSCR(UnmapMemory)(screen->dev, real->mem);
+         } else {
+            p_atomic_set(&real->u.real.cpu_ptr, cpu_ptr);
          }
-
-         VKSCR(UnmapMemory)(screen->dev, real->mem);
-      } else {
-         p_atomic_set(&real->u.real.cpu_ptr, cpu_ptr);
       }
       zink_bo_unlock_mem(real);
    }
