@@ -445,8 +445,8 @@ zink_resource_image_barrier(struct zink_context *ctx, struct zink_resource *res,
    bool has_usage = zink_resource_has_usage(res);
    bool completed = !has_usage || zink_resource_usage_check_completion_fast(zink_screen(ctx->base.screen), res, ZINK_RESOURCE_ACCESS_RW);
    bool usage_matches = zink_resource_usage_matches(res, ctx->bs);
-   VkCommandBuffer cmdbuf = GENERAL && new_layout == VK_IMAGE_LAYOUT_GENERAL ?
-                            (UNSYNCHRONIZED ? ctx->bs->unsynchronized_cmdbuf : is_write ? zink_get_cmdbuf(ctx, NULL, res) : zink_get_cmdbuf(ctx, res, NULL)) :
+   VkCommandBuffer cmdbuf = GENERAL && new_layout == VK_IMAGE_LAYOUT_GENERAL && !UNSYNCHRONIZED ?
+                            (is_write ? zink_get_cmdbuf(ctx, NULL, res) : zink_get_cmdbuf(ctx, res, NULL)) :
                             update_unordered_access_and_get_cmdbuf<UNSYNCHRONIZED>::apply(ctx, res, usage_matches, is_write);
 
    assert(new_layout);
@@ -463,7 +463,7 @@ zink_resource_image_barrier(struct zink_context *ctx, struct zink_resource *res,
    if (is_write)
       res->obj->last_write = flags;
    if (GENERAL) {
-      bool unordered = ctx->unordered_blitting || cmdbuf == ctx->bs->reordered_cmdbuf;
+      bool unordered = ctx->unordered_blitting || cmdbuf == ctx->bs->reordered_cmdbuf || UNSYNCHRONIZED;
       apply_new_access(ctx, res, flags, pipeline, unordered, usage_matches, is_write);
    } else {
       res->obj->access = flags;
@@ -603,7 +603,13 @@ zink_resource_memory_barrier(struct zink_context *ctx, struct zink_resource *res
    bool has_usage = zink_resource_has_usage(res);
    bool completed = !has_usage || zink_resource_usage_check_completion_fast(zink_screen(ctx->base.screen), res, ZINK_RESOURCE_ACCESS_RW);
    bool usage_matches = zink_resource_usage_matches(res, ctx->bs);
-   if (!usage_matches) {
+   if (UNSYNCHRONIZED) {
+      assert(!usage_matches || (res->obj->unordered_write && res->obj->unordered_read));
+      res->obj->unordered_write = true;
+      res->obj->unordered_read = true;
+      if (!usage_matches)
+         res->obj->has_ordered_access = false;
+   } else if (!usage_matches) {
       res->obj->unordered_write = true;
       if (is_write || completed)
          res->obj->unordered_read = true;
@@ -611,7 +617,6 @@ zink_resource_memory_barrier(struct zink_context *ctx, struct zink_resource *res
    }
    bool unordered_usage_matches = res->obj->unordered_access && usage_matches;
    bool unordered = unordered_res_exec(ctx, res, is_write);
-   assert(!UNSYNCHRONIZED || !usage_matches);
    if (res->obj->transfer_rp && res->obj->transfer_rp < ctx->last_transfer_sync && !unordered &&
        res->obj->access == VK_ACCESS_TRANSFER_WRITE_BIT && res->obj->access_stage == VK_PIPELINE_STAGE_TRANSFER_BIT) {
       res->obj->transfer_rp = 0;
@@ -723,7 +728,7 @@ zink_resource_image_barrier_general(struct zink_context *ctx, struct zink_resour
    /* this is just a synchronization barrier with GENERAL layout: use memory barrier for better granularity */
    if (zink_resource_access_is_write(flags) && zink_is_swapchain(res))
       zink_kopper_set_readback_needs_update(res);
-   zink_resource_memory_barrier<barrier_KHR_synchronzation2, false, true>(ctx, res, flags, pipeline);
+   zink_resource_memory_barrier<barrier_KHR_synchronzation2, UNSYNCHRONIZED, true>(ctx, res, flags, pipeline);
 }
 
 void

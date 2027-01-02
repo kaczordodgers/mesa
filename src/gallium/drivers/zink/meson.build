@@ -137,6 +137,20 @@ if with_tests
       suite : ['zink'],
     )
     test(
+      'zink_sync_unsync_test',
+      executable(
+        'zink_sync_unsync_test',
+        ['zink_sync_unsync_test.c', zink_device_info, zink_instance, vk_dispatch_table, spirv_info_h],
+        dependencies : [idep_nir, idep_nir_headers, idep_mesautil, idep_vulkan_util_headers,
+                        idep_vulkan_util, idep_vulkan_wsi_defines, idep_vtn, idep_xmlconfig,
+                        dep_libdrm, dep_llvm, dep_dl, dep_m, dep_thread, vulkan_wsi_deps],
+        link_with : [libzink, libgallium, libgalliumvl_stub],
+        include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_vulkan_util, inc_zink_vk],
+        c_args : [zink_c_args],
+      ),
+      suite : ['zink'],
+    )
+    test(
       'zink_instance_test',
       executable(
         'zink_instance_test',
